@@ -70,21 +70,14 @@ struct Network {
     host: Ipv4Addr,
     /// The CLI's `--broadcast`.
     broadcast: Ipv4Addr,
-    /// The command the CLI runs under, which keeps it off real networks:
-    /// `nsenter` into its namespace on Linux, `sandbox-exec` on macOS.
-    wrapper: Vec<String>,
-    /// On Linux, the CLI's namespace, held open: `wrapper` enters it through
-    /// this handle.
-    _namespace: Option<isolation::IsolatedPair>,
+    launcher: isolation::Launcher,
 }
 
 /// The isolated network for a test that runs the CLI, checked before every
 /// use.
 fn network() -> Network {
+    let launcher = isolation::Launcher::verify(isolation::Placement::ScriptedPeer);
     if cfg!(target_os = "linux") {
-        // This test's namespace and the CLI's must both be the ones
-        // netns-run.sh made, whatever the variables below say.
-        let pair = isolation::require_isolated_pair();
         let variable = |name: &str| {
             env::var(name).unwrap_or_else(|_| panic!("scripts/netns-run.sh sets {name}"))
         };
@@ -98,8 +91,7 @@ fn network() -> Network {
             search_bind: Ipv4Addr::UNSPECIFIED,
             host: address("OBSERVERIP_NETNS_HOST_IP"),
             broadcast: address("OBSERVERIP_NETNS_BROADCAST"),
-            wrapper: pair.cli_prefix(),
-            _namespace: Some(pair),
+            launcher,
         }
     } else {
         Network {
@@ -107,8 +99,7 @@ fn network() -> Network {
             search_bind: Ipv4Addr::LOCALHOST,
             host: Ipv4Addr::LOCALHOST,
             broadcast: Ipv4Addr::LOCALHOST,
-            wrapper: isolation::sandbox(Path::new(env!("CARGO_MANIFEST_DIR"))),
-            _namespace: None,
+            launcher,
         }
     }
 }
@@ -177,14 +168,9 @@ fn observerip_within(
     args: &[&str],
     peer: Option<&TestPeer>,
 ) -> (Output, Termination) {
-    // Never run the CLI directly: only isolated.
-    let Some((program, wrapper_args)) = network.wrapper.split_first() else {
-        panic!("observerip {args:?}: no isolation wrapper, so the CLI could reach a real network");
-    };
-    let mut command = Command::new(program);
-    command
-        .args(wrapper_args)
-        .arg(env!("CARGO_BIN_EXE_observerip"));
+    let mut command = network
+        .launcher
+        .command(Path::new(env!("CARGO_BIN_EXE_observerip")));
     run_cli(command.args(args), limit, args, peer)
 }
 

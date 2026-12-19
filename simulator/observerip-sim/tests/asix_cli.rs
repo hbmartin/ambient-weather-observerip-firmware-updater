@@ -80,11 +80,6 @@ fn take_turn() -> MutexGuard<'static, ()> {
     TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The workspace root, which holds the sandbox profile.
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 /// The CLI that OBSERVERIP_CLI names, or else one built into a target
 /// directory of its own, so that the nested Cargo does not wait on the lock of
 /// the build running this test.
@@ -117,31 +112,8 @@ fn cli() -> &'static Path {
     })
 }
 
-/// A command that runs the CLI where it can send only to this host: in a
-/// sandbox on macOS, or on Linux directly in the namespace of
-/// `scripts/netns-run.sh`, after checking that namespace and its pair.
-fn isolated_cli() -> Command {
-    if cfg!(target_os = "macos") {
-        let prefix = isolation::sandbox(&repository());
-        let mut command = Command::new(&prefix[0]);
-        command.args(&prefix[1..]).arg(cli());
-        command
-    } else {
-        isolation::require_isolated_pair();
-        Command::new(cli())
-    }
-}
-
-/// Fails unless this test runs on Linux in the namespace of
-/// `scripts/netns-run.sh`, with the simulator's addresses on its loopback.
-fn require_lan_namespace() {
-    if !cfg!(target_os = "linux") {
-        panic!(
-            "this test needs 198.18.0.1 and 198.18.0.100 as host addresses and UDP 69, which \
-             it gets only on Linux under scripts/netns-run.sh; see docs/ObserverIP-Simulator.md"
-        );
-    }
-    isolation::require_isolated_pair();
+/// Verify the update mirror addresses after the launcher checks the namespace.
+fn require_lan_addresses() {
     for address in [ROUTER, MODULE] {
         if let Err(error) = UdpSocket::bind((address, 0)) {
             panic!("{address} is not a host address ({error}): run under scripts/netns-run.sh");
@@ -322,7 +294,8 @@ fn simulator(firmware: &Path, forwards: &[String], capture: Option<&Path>) -> Pr
 #[ignore = "requires OBSERVERIP_FIRMWARE; on Linux run under scripts/netns-run.sh"]
 fn the_cli_discovers_the_simulated_module() {
     let _turn = take_turn();
-    let mut discover = isolated_cli();
+    let launcher = isolation::Launcher::verify(isolation::Placement::SimulatorDiscovery);
+    let mut discover = launcher.command(cli());
     let (firmware, _) = stock::firmware();
     let directory = ScratchDir::new("asix-cli-discover");
     let capture = directory.path().join("wire.pcap");
@@ -548,7 +521,8 @@ fn probe_until(simulator: &Process, capture: &Path, span: Duration) -> Datagram 
 #[ignore = "requires OBSERVERIP_FIRMWARE; runs only on Linux under scripts/netns-run.sh"]
 fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
     let _turn = take_turn();
-    require_lan_namespace();
+    let launcher = isolation::Launcher::verify(isolation::Placement::SimulatorUpdate);
+    require_lan_addresses();
     let (firmware, _) = stock::firmware();
     let directory = ScratchDir::new("asix-cli-update");
     let capture = directory.path().join("wire.pcap");
@@ -560,7 +534,8 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
 
     let mut update = Process::spawn(
         "observerip update",
-        Command::new(cli())
+        launcher
+            .command(cli())
             .args(["update", "--host-ip", &ROUTER.to_string()])
             .args(["--mac", MODULE_MAC, "--broadcast", &MODULE.to_string()])
             .arg(&firmware),

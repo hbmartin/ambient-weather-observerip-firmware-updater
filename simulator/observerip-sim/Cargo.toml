@@ -30,6 +30,7 @@ smoltcp = { version = "0.14.0", default-features = false, features = [
 socket2 = "0.6"
 
 [dev-dependencies]
+observerip-test-support = { path = "../../test-support" }
 ephyra.workspace = true
 # The LAN tests check the DHCP server against smoltcp's own client.
 smoltcp = { version = "0.14.0", default-features = false, features = ["socket-dhcpv4"] }
