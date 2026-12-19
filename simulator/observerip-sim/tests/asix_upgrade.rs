@@ -143,7 +143,7 @@ impl Outcome {
 
 fn working_block(station: &Station) -> Vec<u8> {
     let start = usize::from(RAM_COPY);
-    station.machine.board().xram()[start..start + BLOCK_LEN].to_vec()
+    station.runner.board().xram()[start..start + BLOCK_LEN].to_vec()
 }
 
 /// What the module sent since `since`, sorted two ways from one collection:
@@ -171,7 +171,7 @@ fn saved_file_name(block: &[u8]) -> &[u8] {
 
 fn saved_block(station: &Station) -> &[u8] {
     let start = usize::try_from(CONFIG_SECTOR.start).expect("small");
-    &station.machine.board().flash()[start..start + BLOCK_LEN]
+    &station.runner.board().flash()[start..start + BLOCK_LEN]
 }
 
 /// Sends `request` from the router's [`REPLY_PORT`] to `port` on the module,
@@ -188,7 +188,7 @@ fn send(
     } else {
         (EthernetAddress(MODULE_MAC), station.address())
     };
-    station.machine.board_mut().take_flash_modified();
+    station.runner.board_mut().take_flash_modified();
     let ram_before = working_block(station);
     let resets = station.resets.len();
     let since = station.now();
@@ -204,7 +204,7 @@ fn send(
     while station.now() < end && station.resets.len() == resets {
         station.step();
     }
-    let xram = station.machine.board().xram();
+    let xram = station.runner.board().xram();
     let pointer = usize::from(u16::from_be_bytes([
         xram[REQUEST_POINTER],
         xram[REQUEST_POINTER + 1],
@@ -215,8 +215,8 @@ fn send(
         replies,
         management,
         reset: station.resets.get(resets).map(|&(_, reset)| reset),
-        marker: station.machine.cpu().iram()[LOADER_MARKER].to_vec(),
-        flash_written: station.machine.board_mut().take_flash_modified(),
+        marker: station.runner.cpu().iram()[LOADER_MARKER].to_vec(),
+        flash_written: station.runner.board_mut().take_flash_modified(),
         ram_before,
         ram_after: working_block(station),
         console_mark,
@@ -345,7 +345,7 @@ fn an_upgrade_request_saves_the_server_and_file_name_and_reboots() {
     // accepts the block it saved. Clearing the working copy as the reboot
     // starts shows that the image reads it back from flash.
     let start = usize::from(RAM_COPY);
-    station.machine.board_mut().xram_mut()[start..start + BLOCK_LEN].fill(0);
+    station.runner.board_mut().xram_mut()[start..start + BLOCK_LEN].fill(0);
     run_to_ready(&mut station, outcome.console_mark);
     assert!(
         !station.console[outcome.console_mark..].contains(INVALID_CONFIGURATION),
@@ -510,12 +510,12 @@ fn the_image_ignores_every_other_request_type() {
         }
     }
     // Nothing comes late either.
-    station.machine.board_mut().take_flash_modified();
+    station.runner.board_mut().take_flash_modified();
     let resets = station.resets.len();
     let since = station.now();
     station.run_for(ANSWER_LIMIT);
     assert_eq!(station.resets.len(), resets);
-    assert!(!station.machine.board_mut().take_flash_modified());
+    assert!(!station.runner.board_mut().take_flash_modified());
     let (replies, management) = sent_since(&station, since);
     assert!(replies.is_empty(), "{replies:?}");
     assert!(management.is_empty(), "{management:?}");

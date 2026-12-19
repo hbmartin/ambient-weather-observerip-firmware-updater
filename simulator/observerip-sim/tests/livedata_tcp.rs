@@ -47,7 +47,7 @@ const COUNTDOWN_OVER: Duration = Duration::from_secs(16);
 
 /// The `HTTP TIMEOUT` countdown's value.
 fn countdown(station: &Station) -> u8 {
-    station.machine.board().xram()[COUNTDOWN]
+    station.runner.board().xram()[COUNTDOWN]
 }
 
 /// The image's HTTP connection records, one every `0x9C` bytes of xDATA. The
@@ -61,7 +61,7 @@ const CALLBACK_RECORD: usize = 0x4253;
 
 /// The peer port of the connection the TCP event callback handles.
 fn callback_peer_port(station: &Station) -> u16 {
-    let xram = station.machine.board().xram();
+    let xram = station.runner.board().xram();
     let at = PEER_PORTS + usize::from(xram[CALLBACK_RECORD]) * RECORD;
     u16::from_be_bytes([xram[at], xram[at + 1]])
 }
@@ -739,7 +739,7 @@ fn giving_up_early_spares_the_module(after: Duration, how: GiveUp) {
         "end callback for the later connection",
         Duration::from_secs(2),
         |station| {
-            station.machine.cpu().pc() == COUNTDOWN_CHECK && callback_peer_port(station) == port
+            station.runner.cpu().pc() == COUNTDOWN_CHECK && callback_peer_port(station) == port
         },
     );
     assert!(
