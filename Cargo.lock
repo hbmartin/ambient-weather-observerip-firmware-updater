@@ -209,6 +209,9 @@ dependencies = [
 [[package]]
 name = "observerip-test-support"
 version = "0.1.0"
+dependencies = [
+ "nix",
+]
 
 [[package]]
 name = "ppv-lite86"

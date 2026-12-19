@@ -1,11 +1,18 @@
-//! Own a test child and drain both pipes until its reaped exit.
+//! Own a test child and bound the time spent draining its pipes after exit.
 
+use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, poll};
 use std::io::{self, Read};
+use std::os::fd::AsFd;
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
+
+// finish() has no caller-supplied deadline. Give both readers one shared
+// budget after reaping, even if a descendant inherited a pipe.
+const FINISH_DRAIN: Duration = Duration::from_secs(1);
 
 /// How the child ended, judged from its reaped status.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,12 +27,34 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn collect(mut stream: impl Read + Send + 'static) -> Self {
+    fn collect(
+        name: &'static str,
+        mut stream: impl Read + AsFd + Send + 'static,
+        deadline: Arc<OnceLock<Instant>>,
+    ) -> Self {
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&bytes);
         let reader = thread::spawn(move || {
             let mut buf = [0; 8192];
             loop {
+                // This thread is the only reader. Poll for data or EOF so a
+                // silent writer cannot block shutdown. Check the deadline
+                // on busy passes as well.
+                let mut fds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+                let ready = poll(&mut fds, 10_u16);
+                if deadline.get().is_some_and(|end| Instant::now() >= *end) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "incomplete child output: {name} did not close before the deadline"
+                        ),
+                    ));
+                }
+                match ready {
+                    Ok(0) | Err(Errno::EINTR) => continue,
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {}
+                }
                 match stream.read(&mut buf) {
                     Ok(0) => return Ok(()),
                     Ok(n) => sink
@@ -68,6 +97,7 @@ pub struct Process {
     name: &'static str,
     child: Child,
     status: Option<ExitStatus>,
+    drain_deadline: Arc<OnceLock<Instant>>,
     stdout: Pipe,
     stderr: Pipe,
 }
@@ -80,12 +110,22 @@ impl Process {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap_or_else(|error| panic!("starting {name} failed with {error}"));
-        let stdout = Pipe::collect(child.stdout.take().expect("stdout"));
-        let stderr = Pipe::collect(child.stderr.take().expect("stderr"));
+        let drain_deadline = Arc::new(OnceLock::new());
+        let stdout = Pipe::collect(
+            "stdout",
+            child.stdout.take().expect("stdout"),
+            Arc::clone(&drain_deadline),
+        );
+        let stderr = Pipe::collect(
+            "stderr",
+            child.stderr.take().expect("stderr"),
+            Arc::clone(&drain_deadline),
+        );
         Self {
             name,
             child,
             status: None,
+            drain_deadline,
             stdout,
             stderr,
         }
@@ -109,12 +149,17 @@ impl Process {
         self.status.is_none()
     }
 
-    fn join(&mut self) -> io::Result<()> {
+    fn join(&mut self, deadline: Instant) -> io::Result<()> {
+        self.drain_deadline.get_or_init(|| deadline);
         self.stdout.join().and(self.stderr.join())
     }
 
     /// Kill only a still-running child. A natural exit racing the signal
     /// counts as a natural exit.
+    ///
+    /// # Errors
+    /// Returns an error if stopping, reaping or reading the child fails,
+    /// including a timeout if either pipe stays open for more than a second.
     pub fn finish(mut self) -> io::Result<(Output, Ended)> {
         let status = match self.status {
             Some(status) => Some(status),
@@ -128,7 +173,7 @@ impl Process {
             self.child.wait()?
         };
         self.status = Some(status);
-        self.join()?;
+        self.join(Instant::now() + FINISH_DRAIN)?;
         let ended = if sent_kill && status.signal() == Some(9) {
             Ended::Killed
         } else {
@@ -144,6 +189,11 @@ impl Process {
         ))
     }
 
+    /// Wait for the output predicate, including a final check on exit.
+    ///
+    /// # Panics
+    /// If the predicate stays false, output collection fails or the deadline
+    /// expires while waiting for the child or its pipes.
     pub fn wait_for(&mut self, what: &str, limit: Duration, done: impl Fn(&str, &str) -> bool) {
         let end = Instant::now() + limit;
         loop {
@@ -151,7 +201,7 @@ impl Process {
                 return;
             }
             if !self.running() {
-                self.join().expect("reading child output");
+                self.join(end).expect("reading child output");
                 if done(&self.stdout(), &self.stderr()) {
                     return;
                 }
@@ -163,7 +213,9 @@ impl Process {
                 self.name,
                 self.report()
             );
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(
+                Duration::from_millis(20).min(end.saturating_duration_since(Instant::now())),
+            );
         }
     }
 
@@ -171,6 +223,10 @@ impl Process {
         self.wait_for(line, limit, |_, stderr| stderr.contains(line));
     }
 
+    /// Wait for the child and both output streams within the same limit.
+    ///
+    /// # Panics
+    /// If the child or either reader fails to finish in time, or reading fails.
     pub fn exit(&mut self, limit: Duration) -> ExitStatus {
         let end = Instant::now() + limit;
         while self.running() {
@@ -180,9 +236,11 @@ impl Process {
                 self.name,
                 self.report()
             );
-            thread::sleep(Duration::from_millis(20));
+            thread::sleep(
+                Duration::from_millis(20).min(end.saturating_duration_since(Instant::now())),
+            );
         }
-        self.join().expect("reading child output");
+        self.join(end).expect("reading child output");
         self.status.expect("child exited")
     }
 
@@ -203,7 +261,7 @@ impl Drop for Process {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
-        let _ = self.join();
+        let _ = self.join(Instant::now());
     }
 }
 
@@ -213,6 +271,51 @@ mod tests {
 
     fn shell(script: &str) -> Process {
         Process::spawn("fixture", Command::new("sh").args(["-c", script]))
+    }
+
+    #[test]
+    #[should_panic(expected = "incomplete child output")]
+    fn exit_deadline_includes_a_pipe_inherited_by_a_descendant() {
+        let mut child = shell("sleep 2 & exit 0");
+        child.exit(Duration::from_millis(200));
+    }
+
+    #[test]
+    #[should_panic(expected = "incomplete child output")]
+    fn readiness_after_exit_does_not_wait_forever_for_stderr() {
+        let mut child = shell("sleep 2 >/dev/null & exit 0");
+        child.wait_for_stderr("missing", Duration::from_millis(200));
+    }
+
+    #[test]
+    fn finish_reports_an_inherited_writer_instead_of_returning_partial_output() {
+        let mut child = shell("sleep 3 2>/dev/null & exit 0");
+        child.status = Some(child.child.wait().unwrap());
+        let error = child.finish().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("stdout"), "{error}");
+    }
+
+    #[test]
+    fn drop_joins_the_reader_even_while_a_writer_stays_open() {
+        let mut child = shell("exit 0");
+        child.status = Some(child.child.wait().unwrap());
+        child.stdout.join().unwrap();
+        // Keep the write end ourselves so a failed test can always release it.
+        let (read, write) = io::pipe().unwrap();
+        child.stdout = Pipe::collect("stdout", read, Arc::clone(&child.drain_deadline));
+        let bytes = Arc::downgrade(&child.stdout.bytes);
+        let (done, stopped) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            drop(child);
+            let _ = done.send(());
+        });
+        let result = stopped.recv_timeout(Duration::from_secs(1));
+        let reader_gone = bytes.upgrade().is_none();
+        drop(write);
+        worker.join().unwrap();
+        result.expect("drop blocked waiting for EOF");
+        assert!(reader_gone, "drop left a detached reader");
     }
 
     #[test]
