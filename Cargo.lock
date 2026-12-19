@@ -7,6 +7,7 @@ name = "ambient-weather-observerip-firmware-updater"
 version = "0.1.0"
 dependencies = [
  "ephyra",
+ "observerip-test-support",
 ]
 
 [[package]]
@@ -200,9 +201,14 @@ version = "0.1.0"
 dependencies = [
  "ctrlc",
  "ephyra",
+ "observerip-test-support",
  "smoltcp",
  "socket2",
 ]
+
+[[package]]
+name = "observerip-test-support"
+version = "0.1.0"
 
 [[package]]
 name = "ppv-lite86"

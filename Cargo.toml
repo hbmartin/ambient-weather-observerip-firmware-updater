@@ -10,13 +10,14 @@ path = "src/main.rs"
 [dependencies]
 
 [dev-dependencies]
+observerip-test-support = { path = "test-support" }
 ephyra.workspace = true
 
 [workspace]
-members = [".", "simulator/observerip-sim"]
+members = [".", "simulator/observerip-sim", "test-support"]
 # The fuzz targets need libfuzzer-sys and nightly.
 exclude = ["fuzz"]
-default-members = [".", "simulator/observerip-sim"]
+default-members = [".", "simulator/observerip-sim", "test-support"]
 
 [workspace.dependencies]
 ephyra = { version = "0.0.1", default-features = false, features = ["derive"] }
