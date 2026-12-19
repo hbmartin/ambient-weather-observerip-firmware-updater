@@ -293,7 +293,9 @@ Times differ between the two columns for reasons other than the CPU. The module'
 
 The default suite uses small boot programs to check the step that applies a reboot. If that instruction also faults, the runner records both effects. The CLI prints the fault and omits the reboot line in that case. A reboot on an earlier step gets its own line. These tests also cover trace order, UART output and the final flash save.
 
-The firmware suite runs the image in process and needs no network:
+The [TCP observation helpers](../simulator/observerip-sim/tests/support/tcp.rs) match both endpoints and the direction of each segment within one boot. They keep the order of frames seen in the same poll. This lets the split POST test reconstruct the bytes that arrived before the module reset the connection. The Live Data test checks that the MAC accepted the router’s FIN before the firmware reached the end callback for that connection. A frame offered while the MAC was paused counts only when the MAC later accepts it.
+
+The firmware suite uses the local image and loopback clients.
 
 ```sh
 OBSERVERIP_FIRMWARE=/path/to/WH26x2_v4.6.2_0xB064B0E2.bin \

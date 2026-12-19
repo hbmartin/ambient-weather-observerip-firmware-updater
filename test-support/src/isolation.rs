@@ -3,14 +3,14 @@
 //! mistakes an option for a command, cannot reach a module on the LAN.
 //!
 //! - On Linux the tests run under `scripts/netns-run.sh`, which makes two
-//!   network namespaces joined by one veth link. [`require_isolated_pair`]
+//!   network namespaces joined by one veth link. [`Launcher::verify`]
 //!   checks that link and the namespaces before a test opens a socket. It
 //!   trusts no command from the environment: it opens the CLI's namespace by
 //!   the PID that holds it, checks that namespace, and enters it afterwards
 //!   only through the handle it checked.
 //! - On macOS the CLI runs under `sandbox-exec` with
 //!   `scripts/localhost-only.sb`, which lets it send only to 127.0.0.1.
-//!   [`sandbox`] checks once, with this test binary as a one-shot sender that
+//!   [`Launcher::verify`] checks once, with this test binary as a one-shot sender that
 //!   acts only on an argument of its own, that the sandbox refuses a send to
 //!   127.0.0.2, which the kernel keeps on this host anyway, while it allows
 //!   the same send to 127.0.0.1.
@@ -569,11 +569,10 @@ fn requested(args: impl Iterator<Item = String>) -> Option<Result<(Probe, u16), 
     )
 }
 
-/// The one-shot sender that [`sandbox`] runs this test binary as, inside the
-/// sandbox, with [`PROBE_ARG`] among its arguments. Without it, as in any
-/// ordinary run, it does nothing. With it, it sends one datagram from an
-/// ephemeral port on 127.0.0.1 to the probe's destination, prints the
-/// [`Outcome`] after [`OUTCOME`], and passes: it never ends the process.
+/// One-shot sender for the sandbox check in [`Launcher::verify`].
+/// The ordinary test run supplies no probe argument and sends nothing.
+/// An explicit probe sends one datagram from an ephemeral loopback port
+/// and prints the result for the parent test process.
 pub fn sandbox_probe() {
     let Some(request) = requested(env::args().skip(1)) else {
         return;

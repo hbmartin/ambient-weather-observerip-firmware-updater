@@ -50,7 +50,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-`tests/cli.rs` runs the `observerip` binary against the test peer on the CLI's fixed UDP ports, so its tests take turns. Every test there runs the CLI only where it cannot reach a real network, including the test that expects it to stop at bad arguments:
+The updater and simulator CLI suites share a [test launcher](test-support/src/isolation.rs) and [child process owner](test-support/src/process.rs). Both suites take turns on the fixed UDP ports. A mutex serializes threads within each binary and an advisory lock on the test support manifest serializes binaries in the same checkout.
+
+[`tests/cli.rs`](tests/cli.rs) runs `observerip` against a test peer. The [supervisor](tests/support/supervisor.rs) keeps a client running after the updater exits so the client can finish writing its file. Each scripted read attempt records the bytes received, any relay observations and how the attempt ended. A client sending its last ACK can still leave the updater waiting for that ACK.
+
+Every test that starts the updater verifies its network isolation first, including tests for invalid arguments.
 
 - On macOS the CLI runs under `sandbox-exec` with `scripts/localhost-only.sb`, which lets it send only to `127.0.0.1`. A check runs first, with the test binary itself as a one-shot sender in the sandbox, which sends only when given an argument of its own, so an ordinary test run never starts it. Its datagram to `127.0.0.1` must arrive, and its send to `127.0.0.2` must fail with `EPERM` from the send itself, not from setting up its socket. That address is on loopback, so the check's own packets cannot leave the Mac.
 - On Linux these tests are ignored unless they run under `scripts/netns-run.sh`, as the `network` CI job does. The script makes a namespace for the tests and one for the CLI, joined by a veth link. Before a test opens a socket, it checks that each namespace has only loopback and its end of that link, that each end's namespace ID names the other namespace, that both are owned by the tests' own user namespace (both resolved with util-linux `lsns`, 2.38 or later), and that neither has a default route in any routing table. It then runs the CLI only through a handle to the namespace it checked. The script needs unprivileged user namespaces and the `veth` module.
