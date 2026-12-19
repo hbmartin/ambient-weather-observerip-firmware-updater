@@ -367,6 +367,9 @@ struct Connection {
     peer: SocketAddr,
     /// The host side, until the connection ends.
     stream: Option<TcpStream>,
+    /// Make writes return WouldBlock independently of the host's TCP buffers.
+    #[cfg(test)]
+    block_host_writes: bool,
     socket: SocketHandle,
     /// Bytes from the host that the router socket has not taken yet.
     upstream: Vec<u8>,
@@ -733,6 +736,8 @@ impl VirtualLan {
         self.connections.push(Connection {
             peer,
             stream: Some(stream),
+            #[cfg(test)]
+            block_host_writes: false,
             socket,
             upstream: Vec::new(),
             downstream: Vec::new(),
@@ -894,8 +899,15 @@ impl Connection {
                 Ok(received) => self.downstream.extend_from_slice(&chunk[..received]),
             }
         }
+        let mut write_to_host = |bytes: &[u8]| {
+            #[cfg(test)]
+            if self.block_host_writes {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
+            stream.write(bytes)
+        };
         while !self.downstream.is_empty() {
-            match stream.write(&self.downstream) {
+            match write_to_host(&self.downstream) {
                 Ok(0) => break,
                 Ok(written) => {
                     self.downstream.drain(..written);
@@ -1623,6 +1635,33 @@ mod tests {
     }
 
     #[test]
+    fn host_writes_resuming_after_fin_drain_both_queues_before_eof() {
+        const LEN: usize = SOCKET_BUFFER + 4096;
+        let mut setup = Setup::leased(Behavior::Bulk(LEN));
+        let mut client = TcpStream::connect(setup.address).expect("connect");
+        assert!(setup.run(1_000, |lan, _| !lan.connections.is_empty()));
+        setup.lan.connections[0].block_host_writes = true;
+        client.write_all(REQUEST).expect("request");
+        assert!(setup.run(5_000, |lan, _| lan.connections[0].module_finished));
+
+        let connection = &setup.lan.connections[0];
+        let socket = setup.lan.sockets.get::<tcp::Socket>(connection.socket);
+        assert_eq!(socket.state(), tcp::State::CloseWait);
+        assert!(!connection.host_told);
+        assert!(connection.downstream.len() >= SOCKET_BUFFER);
+        assert!(socket.can_recv());
+        assert_eq!(connection.downstream.len() + socket.recv_queue(), LEN);
+
+        setup.lan.connections[0].block_host_writes = false;
+        let (response, ended) = setup.read_to_end(&mut client);
+        ended.expect("a clean end");
+        assert_eq!(response.len(), LEN, "every byte before EOF");
+        for (index, byte) in response.into_iter().enumerate() {
+            assert_eq!(byte, bulk_byte(index), "byte {index}");
+        }
+    }
+
+    #[test]
     fn bytes_the_module_sends_after_its_fin_are_still_held_back() {
         let mut setup = Setup::leased(Behavior::Silent);
         let mut client = TcpStream::connect(setup.address).expect("connect");
@@ -1630,13 +1669,13 @@ mod tests {
         assert!(setup.run(5_000, |lan, _| all_acknowledged(lan)));
         let mut module = Takeover::new(&mut setup);
         let chunk = [0x5A; 1024];
-        // The host reads nothing, so the relay comes to hold bytes back.
-        let mut sent = 0;
-        while setup.lan.connections[0].downstream.len() < SOCKET_BUFFER {
-            assert!(sent < 64 << 20, "the host took {sent} bytes");
+        // A full TCP send buffer can become writable again even without a
+        // client read. Keep writes blocked across the FIN and later segments.
+        setup.lan.connections[0].block_host_writes = true;
+        for _ in 0..SOCKET_BUFFER / chunk.len() {
             module.send(&mut setup, TcpControl::None, &chunk);
-            sent += chunk.len();
         }
+        assert_eq!(setup.lan.connections[0].downstream.len(), SOCKET_BUFFER);
         module.send(&mut setup, TcpControl::Fin, &[]);
         assert_eq!(setup.router_state(), tcp::State::CloseWait);
         assert!(!setup.lan.connections[0].host_told);
@@ -1648,11 +1687,8 @@ mod tests {
             module.send(&mut setup, TcpControl::None, &chunk);
         }
         assert_eq!(setup.router_state(), tcp::State::CloseWait);
-        let held = setup.lan.connections[0].downstream.len();
-        assert!(
-            held < SOCKET_BUFFER + 4096,
-            "the relay holds {held} bytes for a host that reads nothing"
-        );
+        assert!(!setup.lan.connections[0].host_told);
+        assert_eq!(setup.lan.connections[0].downstream.len(), SOCKET_BUFFER);
         assert!(
             setup.lan.sockets.get::<tcp::Socket>(socket).recv_queue() > queued_at_fin,
             "the router socket held back bytes it received after the FIN"
