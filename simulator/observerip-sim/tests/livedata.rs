@@ -23,7 +23,7 @@ use observerip_sim::machine::StepError;
 use observerip_sim::net::{self, DEFAULT_LEASE, Event, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
 use observerip_sim::periph::toe::RingEnd;
-use observerip_sim::runner::Runner;
+use observerip_sim::runner::{Pace, Runner, pace};
 use smoltcp::wire::{
     EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
 };
@@ -265,14 +265,13 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
     }
 }
 
-/// The stock image on a [`Machine`] and a [`VirtualLan`] in this process, kept
+/// The stock image on a [`Runner`] and a [`VirtualLan`] in this process, kept
 /// to real time as the simulator's run keeps it.
 struct Station {
     runner: Runner,
     lan: VirtualLan,
     /// The real time that matches simulated time zero.
     epoch: Instant,
-    next_poll: u64,
     console: String,
     resets: Vec<Reset>,
     /// For each host connection the router accepted, how many resets the
@@ -287,17 +286,12 @@ struct Station {
 
 impl Station {
     const CLOCK: SystemClock = SystemClock::Mhz100;
-    /// Clocks per millisecond of simulated time, the run's LAN poll interval.
-    const POLL_CLOCKS: u64 = 100_000;
-    const SLACK: Duration = Duration::from_millis(5);
-
     /// A station that runs `board` on a LAN that forwards no port yet.
     fn new(board: Board) -> Self {
         Self {
-            runner: Runner::new(board),
+            runner: Runner::new(board).with_lan(),
             lan: VirtualLan::new(DEFAULT_LEASE),
             epoch: Instant::now(),
-            next_poll: 0,
             console: String::new(),
             resets: Vec::new(),
             accepted: BTreeMap::new(),
@@ -322,7 +316,7 @@ impl Station {
     }
 
     fn simulated(&self) -> Duration {
-        Duration::from_nanos(self.runner.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
+        self.runner.now()
     }
 
     /// A receive ring pointer in the image's BDP.
@@ -377,31 +371,28 @@ impl Station {
             Some(_) => self.receive_tail = self.bdp_pointer(BDP_RTPR),
             None => self.follow_receive_tail(),
         }
-        let clocks = report.clocks;
-        if clocks < self.next_poll {
+        let Some(poll) = report.poll else {
             return Ok(());
-        }
-        self.next_poll = clocks + Self::POLL_CLOCKS;
-        let simulated = self.simulated();
+        };
+        let simulated = poll.at;
         let mut tap = Tap {
             board: self.runner.board_mut(),
             tcp: &mut self.tcp,
-            resets: self.resets.len(),
+            resets: poll.resets,
             now: simulated,
         };
         self.lan.poll(simulated, &mut tap);
         for event in self.lan.take_events() {
             eprintln!("{event}");
             if let Event::Connected { peer, .. } = event {
-                self.accepted.insert(peer, self.resets.len());
+                self.accepted.insert(peer, poll.resets);
             }
         }
         self.drain_console();
-        let elapsed = self.epoch.elapsed();
-        if simulated > elapsed + Self::SLACK {
-            thread::sleep(simulated - elapsed);
-        } else if elapsed > simulated + Self::SLACK {
-            self.epoch = Instant::now() - simulated;
+        match pace(self.epoch.elapsed(), simulated) {
+            Pace::Wait(ahead) => thread::sleep(ahead),
+            Pace::GiveUp(behind) => self.epoch += behind,
+            Pace::Continue => {}
         }
         Ok(())
     }
@@ -740,7 +731,7 @@ fn a_fault_between_polls_keeps_the_console_and_the_reset() {
     let mut station = Station::new(Board::new(flash, Station::CLOCK));
     let error = station.run_until_fault(|station| {
         assert!(
-            station.runner.cpu().clocks() < Station::POLL_CLOCKS,
+            station.simulated() < Duration::from_millis(1),
             "the program ran past the first poll interval {}",
             station.report()
         );
