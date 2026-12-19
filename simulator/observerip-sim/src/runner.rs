@@ -119,6 +119,13 @@ impl Runner {
         simulated(self.cpu().clocks(), self.board().clock())
     }
 
+    /// Number of resets since power-on, including those injected between steps.
+    /// Identifies the current boot even before its first [LAN poll](LanPoll).
+    #[must_use]
+    pub fn reset_count(&self) -> usize {
+        self.resets
+    }
+
     /// Core state at the current step boundary.
     pub fn cpu(&self) -> &Cpu {
         self.machine.cpu()
@@ -154,7 +161,7 @@ impl Runner {
             (result.is_ok() && self.schedule.as_mut().is_some_and(|s| s.due(clocks))).then(|| {
                 LanPoll {
                     at: self.now(),
-                    resets: self.resets,
+                    resets: self.reset_count(),
                 }
             });
         StepReport {
