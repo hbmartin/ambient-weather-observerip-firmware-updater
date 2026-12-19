@@ -12,6 +12,7 @@
 //! peer cancels it and waits for its threads, which closes its sockets.
 
 use crate::supervisor::{self, SETTLE_LIMIT, Signals};
+use crate::supervisor::{Client, ClientAction, ClientStop};
 use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -177,6 +178,7 @@ pub struct ClientRun {
     /// `None` if the command was killed: it ran past its limit, or the peer
     /// was cancelled.
     pub status: Option<ExitStatus>,
+    pub stopped: Option<ClientStop>,
     /// What it wrote to stdout and stderr.
     pub output: String,
     /// The file it wrote, if any.
@@ -524,10 +526,9 @@ fn take_upgrade(
             let route = if let Some(proxy) = proxy {
                 // The client may have sent its last ACK just before it
                 // exited: relay until the updater has taken it and exited.
-                signals.wait_for_updater(SETTLE_LIMIT);
                 Route::Relayed {
                     requester: proxy.upstream,
-                    observed: proxy.finish()?,
+                    observed: supervisor::settle(signals, proxy)?,
                 }
             } else {
                 Route::Direct
@@ -624,22 +625,28 @@ fn run_client_with(
         // started, such as QEMU under a driver script.
         .process_group(0)
         .spawn()?;
-    let deadline = Instant::now() + limit;
+    let mut client = Client::start(Instant::now(), limit);
     let mut status = None;
-    let mut marked = false;
+    let mut stopped = None;
     // An error here must not leave the command running: it ends the wait,
     // and is returned once the command is stopped and reaped.
     let mut failed = None;
-    while Instant::now() < deadline && !signals.cancelled() {
-        if !marked && signals.updater_exited() {
-            if let Err(error) = File::create(&marker) {
-                failed = Some(io::Error::new(
-                    error.kind(),
-                    format!("creating {}: {error}", marker.display()),
-                ));
+    loop {
+        match client.observe(Instant::now(), signals.server_state()) {
+            ClientAction::Stop(reason) => {
+                stopped = Some(reason);
                 break;
             }
-            marked = true;
+            ClientAction::Poll => {}
+            ClientAction::MarkExit => {
+                if let Err(error) = File::create(&marker) {
+                    failed = Some(io::Error::new(
+                        error.kind(),
+                        format!("creating {}: {error}", marker.display()),
+                    ));
+                    break;
+                }
+            }
         }
         match child.try_wait() {
             Ok(None) => {}
@@ -686,6 +693,7 @@ fn run_client_with(
     else {
         return Ok(ClientRun {
             status,
+            stopped,
             output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
             bytes: fs::read(&output).ok(),
             cleanup_error,
@@ -970,6 +978,7 @@ mod tests {
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "{run:?}");
         assert_eq!(run.status, None);
+        assert_eq!(run.stopped, Some(ClientStop::Cancelled));
         assert_eq!(run.cleanup_error, None);
         assert_released_writes_nothing(&directory);
     }

@@ -1141,7 +1141,8 @@ fn tftp_clients_fetch_every_byte() {
             .unwrap();
             if !succeeded {
                 failures.push(format!(
-                    "{name}, {len} bytes: the client did not finish: {exit}"
+                    "{name}, {len} bytes: the client did not finish: {exit}, stop reason {:?}",
+                    client.stopped
                 ));
             }
             if let Some(error) = &client.cleanup_error {

@@ -71,7 +71,7 @@ impl Signals {
 
     /// Waits until the CLI has exited, the peer was cancelled, or `limit`
     /// passes.
-    pub fn wait_for_updater(&self, limit: Duration) {
+    fn wait_for_updater(&self, limit: Duration) {
         let deadline = Instant::now() + limit;
         while !self.over() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(20));
@@ -160,6 +160,58 @@ pub fn finish_peer(peer: &TestPeer, limit: Duration) -> bool {
     timed_out
 }
 
+/// Client stop reasons remain distinct even when both require group cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientStop {
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ClientAction {
+    MarkExit,
+    Poll,
+    Stop(ClientStop),
+}
+
+/// Observe the marker only once and let the client finish writing after it.
+pub struct Client {
+    deadline: Instant,
+    marked: bool,
+}
+
+impl Client {
+    pub fn start(now: Instant, limit: Duration) -> Self {
+        Self {
+            deadline: now + limit,
+            marked: false,
+        }
+    }
+
+    pub fn observe(&mut self, now: Instant, server: ServerState) -> ClientAction {
+        if matches!(server, ServerState::Cancelled) {
+            ClientAction::Stop(ClientStop::Cancelled)
+        } else if now >= self.deadline {
+            ClientAction::Stop(ClientStop::TimedOut)
+        } else if !self.marked && matches!(server, ServerState::Exited) {
+            self.marked = true;
+            ClientAction::MarkExit
+        } else {
+            ClientAction::Poll
+        }
+    }
+}
+
+/// A client may exit while its last ACK is still in flight. Keep its relay
+/// running until the server exits, cancellation, or the settlement deadline.
+pub fn settle(
+    signals: &Signals,
+    proxy: crate::impairment::Proxy,
+) -> std::io::Result<crate::impairment::Observed> {
+    signals.wait_for_updater(SETTLE_LIMIT);
+    proxy.finish()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,6 +233,30 @@ mod tests {
         assert_eq!(
             run.observe(start + CLI_LIMIT + CLI_GRACE, true, false),
             Action::Deadline
+        );
+    }
+
+    #[test]
+    fn client_observes_the_exit_once_and_still_has_its_own_budget() {
+        let now = Instant::now();
+        let mut client = Client::start(now, CLI_GRACE);
+        assert_eq!(
+            client.observe(now, ServerState::Running),
+            ClientAction::Poll
+        );
+        assert_eq!(
+            client.observe(now, ServerState::Exited),
+            ClientAction::MarkExit
+        );
+        assert_eq!(client.observe(now, ServerState::Exited), ClientAction::Poll);
+        assert_eq!(
+            client.observe(now + CLI_GRACE, ServerState::Exited),
+            ClientAction::Stop(ClientStop::TimedOut)
+        );
+        let mut cancelled = Client::start(now, CLI_GRACE);
+        assert_eq!(
+            cancelled.observe(now, ServerState::Cancelled),
+            ClientAction::Stop(ClientStop::Cancelled)
         );
     }
 }
