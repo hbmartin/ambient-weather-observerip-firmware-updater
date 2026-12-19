@@ -9,13 +9,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{self, Read as _, Write as _};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::rc::Rc;
 use std::time::Duration;
 
 use observerip_sim::board::Reset;
 use observerip_sim::periph::mac::Delivery;
-use smoltcp::wire::{EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket};
+use station::tcp::{Flow, Segment as WireSegment, Window};
 
 #[path = "support/station.rs"]
 mod station;
@@ -186,29 +186,20 @@ impl Segment {
 
     /// The segment in `frame` and its payload.
     fn parse_with_payload(frame: &[u8]) -> Option<(Self, &[u8])> {
-        let ethernet = EthernetFrame::new_checked(frame).ok()?;
-        (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
-        let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
-        (ip.next_header() == IpProtocol::Tcp).then_some(())?;
-        let header = ip.payload();
-        let tcp = TcpPacket::new_checked(header).ok()?;
-        // The payload, borrowed from the frame rather than from the packet.
-        let payload = &header[header.len() - tcp.payload().len()..];
-        // smoltcp keeps sequence numbers signed, so read them from the header.
-        let word = |at: usize| u32::from_be_bytes(header[at..at + 4].try_into().expect("4 bytes"));
+        let wire = WireSegment::parse(frame, 0)?;
         let segment = Self {
-            src_port: tcp.src_port(),
-            dst_port: tcp.dst_port(),
-            seq: word(4),
-            ack: word(8),
-            syn: tcp.syn(),
-            fin: tcp.fin(),
-            rst: tcp.rst(),
-            psh: tcp.psh(),
-            has_ack: tcp.ack(),
-            len: payload.len(),
+            src_port: wire.source.port(),
+            dst_port: wire.destination.port(),
+            seq: wire.seq,
+            ack: wire.acknowledgment,
+            syn: wire.syn,
+            fin: wire.fin,
+            rst: wire.rst,
+            psh: wire.psh,
+            has_ack: wire.ack,
+            len: wire.payload.len(),
         };
-        Some((segment, payload))
+        Some((segment, wire.payload))
     }
 
     /// The sequence number just past its payload.
@@ -715,26 +706,35 @@ fn giving_up_early_spares_the_module(after: Duration, how: GiveUp) {
     assert_eq!(countdown_after, CANCELLED, "after the client gave up");
 
     station.run_for((requested + COUNTDOWN_OVER).saturating_sub(station.now()));
-    let since = station.now();
+    let window = Window::start(&station);
     let mut client = Client::get(&station, address, "/livedata.htm");
     client.read_page(&mut station);
-    let port = router_port(&station, since);
+    let module = SocketAddrV4::new(station.address(), 80);
+    let router = window
+        .accepted(&station.received)
+        .find(|s| s.destination == module && s.syn && !s.ack)
+        .expect("the module accepted the later connection's SYN")
+        .source;
+    let flow = Flow { module, router };
+    assert!(
+        window
+            .sent(&station)
+            .any(|s| flow.outgoing(&s) && s.syn && s.ack)
+    );
+    let port = router.port();
     // The image learns that a connection whose page it finished has ended
     // only once the client closes its side too, so while the client keeps it
     // open, the router must not end it for the client.
     station.run_for(Duration::from_millis(100));
-    let early_fin = station
-        .received
-        .iter()
-        .filter(|received| received.at >= since)
-        .filter_map(|received| Segment::parse(&received.frame))
-        .find(|segment| segment.src_port == port && segment.dst_port == 80 && segment.fin);
+    let early_fin = window
+        .offered(&station.received)
+        .find(|s| flow.incoming(s) && s.fin);
     assert!(
         early_fin.is_none(),
         "the router sent the module {early_fin:?} while the client was still open"
     );
     drop(client);
-    let closed = station.now();
+    let closed = Window::start(&station);
     station.run_until(
         "end callback for the later connection",
         Duration::from_secs(2),
@@ -743,7 +743,9 @@ fn giving_up_early_spares_the_module(after: Duration, how: GiveUp) {
         },
     );
     assert!(
-        accepted_from_router(&station, port, closed).any(|(_, segment)| segment.fin),
+        closed
+            .accepted(&station.received)
+            .any(|s| flow.incoming(&s) && s.fin),
         "the client's close reached the module before its end callback"
     );
     station.run_for(Duration::from_secs(2));

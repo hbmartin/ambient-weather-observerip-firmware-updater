@@ -8,6 +8,9 @@
     reason = "each integration test binary uses a different subset"
 )]
 
+#[path = "tcp.rs"]
+pub mod tcp;
+
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::Duration;
 
@@ -33,6 +36,10 @@ pub const MODULE_MAC: [u8; 6] = [0x00, 0x0E, 0xC6, 0x00, 0x00, 0x01];
 #[derive(Debug, Clone)]
 pub struct Sent {
     pub at: Duration,
+    /// Reset count at the instant of observation.
+    pub boot: usize,
+    /// Index across both logs, including frames sharing the same poll time.
+    pub order: usize,
     pub frame: Vec<u8>,
 }
 
@@ -41,6 +48,10 @@ pub struct Sent {
 #[derive(Debug, Clone)]
 pub struct Received {
     pub at: Duration,
+    /// Reset count at the instant of observation.
+    pub boot: usize,
+    /// Index across both logs, including frames sharing the same poll time.
+    pub order: usize,
     pub frame: Vec<u8>,
     pub delivery: Delivery,
 }
@@ -129,6 +140,7 @@ pub type WireFilter = Box<dyn FnMut(Direction, &[u8], Duration) -> bool>;
 /// The module's side of the wire, recording what crosses it either way.
 struct Tap<'a> {
     board: &'a mut Board,
+    boot: usize,
     sent: &'a mut Vec<Sent>,
     received: &'a mut Vec<Received>,
     filter: &'a mut Option<WireFilter>,
@@ -148,10 +160,14 @@ impl net::Station for Tap<'_> {
     fn take_transmitted_frames(&mut self) -> Vec<Vec<u8>> {
         let frames = self.board.take_transmitted_frames();
         let now = self.now;
-        self.sent.extend(frames.iter().map(|frame| Sent {
-            at: now,
-            frame: frame.clone(),
-        }));
+        let first = self.sent.len() + self.received.len();
+        self.sent
+            .extend(frames.iter().enumerate().map(|(index, frame)| Sent {
+                boot: self.boot,
+                order: first + index,
+                at: now,
+                frame: frame.clone(),
+            }));
         frames
             .into_iter()
             .filter(|frame| self.passes(Direction::FromModule, frame))
@@ -165,6 +181,8 @@ impl net::Station for Tap<'_> {
         }
         let delivery = self.board.receive_frame(frame);
         self.received.push(Received {
+            boot: self.boot,
+            order: self.sent.len() + self.received.len(),
             at: self.now,
             frame: frame.to_vec(),
             delivery,
@@ -255,6 +273,7 @@ impl Station {
         };
         let now = poll.at;
         let mut tap = Tap {
+            boot: poll.resets,
             board: self.runner.board_mut(),
             sent: &mut self.sent,
             received: &mut self.received,
@@ -292,6 +311,8 @@ impl Station {
     pub fn inject(&mut self, frame: &[u8]) -> Delivery {
         let delivery = self.runner.board_mut().receive_frame(frame);
         self.received.push(Received {
+            boot: self.resets.len(),
+            order: self.sent.len() + self.received.len(),
             at: self.now(),
             frame: frame.to_vec(),
             delivery,

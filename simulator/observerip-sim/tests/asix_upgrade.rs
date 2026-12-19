@@ -21,9 +21,8 @@ use observerip_sim::boot::CONFIG_SECTOR;
 use observerip_sim::config::{self, BLOCK_LEN, RAM_COPY};
 use observerip_sim::net::{CONNECTION_TIMEOUT, DEFAULT_LEASE, Event};
 use observerip_sim::periph::mac::Delivery;
-use smoltcp::wire::{
-    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket,
-};
+use smoltcp::wire::EthernetAddress;
+use station::tcp::{Flow, Segment, Window};
 
 #[path = "support/station.rs"]
 mod station;
@@ -700,49 +699,12 @@ fn a_reset_request_restores_the_defaults_and_reboots_when_asked() {
     }
 }
 
-/// A TCP segment on the module's wire.
-#[derive(Debug)]
-struct Segment {
-    at: Duration,
-    source: SocketAddrV4,
-    destination: SocketAddrV4,
-    seq: u32,
-    syn: bool,
-    ack: bool,
-    rst: bool,
-    payload: Vec<u8>,
-}
-
-/// The IPv4 TCP segments in `frames`, each with its time.
-fn segments<'a>(frames: impl IntoIterator<Item = (Duration, &'a [u8])>) -> Vec<Segment> {
-    frames
-        .into_iter()
-        .filter_map(|(at, frame)| {
-            let ethernet = EthernetFrame::new_checked(frame).ok()?;
-            (ethernet.ethertype() == EthernetProtocol::Ipv4).then_some(())?;
-            let ip = Ipv4Packet::new_checked(ethernet.payload()).ok()?;
-            (ip.next_header() == IpProtocol::Tcp).then_some(())?;
-            let tcp = TcpPacket::new_checked(ip.payload()).ok()?;
-            Some(Segment {
-                at,
-                source: SocketAddrV4::new(ip.src_addr(), tcp.src_port()),
-                destination: SocketAddrV4::new(ip.dst_addr(), tcp.dst_port()),
-                seq: tcp.seq_number().0.cast_unsigned(),
-                syn: tcp.syn(),
-                ack: tcp.ack(),
-                rst: tcp.rst(),
-                payload: tcp.payload().to_vec(),
-            })
-        })
-        .collect()
-}
-
 /// The bytes that `segments` carry in sequence order from `start`: each byte
 /// once, however often it was sent, up to the first gap.
 fn stream(segments: &[&Segment], start: u32) -> Vec<u8> {
     let mut pieces: Vec<(u32, &[u8])> = segments
         .iter()
-        .map(|segment| (segment.seq.wrapping_sub(start), &segment.payload[..]))
+        .map(|segment| (segment.seq.wrapping_sub(start), segment.payload))
         .filter(|(offset, _)| *offset < 1 << 31)
         .collect();
     pieces.sort_by_key(|(offset, _)| *offset);
@@ -791,24 +753,6 @@ fn post(address: SocketAddr, path: &str, body: &str) -> std::io::Result<Posted> 
     Ok(Posted { local, response })
 }
 
-/// Where the station's records stood before one POST.
-#[derive(Clone, Copy)]
-struct Marks {
-    sent: usize,
-    received: usize,
-    events: usize,
-}
-
-impl Marks {
-    fn of(station: &Station) -> Self {
-        Self {
-            sent: station.sent.len(),
-            received: station.received.len(),
-            events: station.events.len(),
-        }
-    }
-}
-
 /// What the router sent the module at `web` on the one connection the module
 /// accepted, from the router's SYN on up to the module's reset, whichever
 /// segments carried it: `accepted` holds the segments the module took, and
@@ -836,11 +780,13 @@ fn request_before_reset(
     };
     // The request starts right after the router's SYN, however the router
     // split it into segments. A SYN sent again has the same number.
+    let flow = Flow {
+        module: web,
+        router,
+    };
     let syns: Vec<u32> = accepted
         .iter()
-        .filter(|segment| {
-            segment.source == router && segment.destination == web && segment.syn && !segment.ack
-        })
+        .filter(|segment| flow.incoming(segment) && segment.syn && !segment.ack)
         .map(|segment| segment.seq)
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -850,15 +796,13 @@ fn request_before_reset(
     };
     let Some(reset) = from_module
         .iter()
-        .find(|segment| segment.source == web && segment.destination == router && segment.rst)
+        .find(|segment| flow.outgoing(segment) && segment.rst)
     else {
         panic!("the module reset the POST's connection: {from_module:?}");
     };
     let carried: Vec<&Segment> = accepted
         .iter()
-        .filter(|segment| {
-            segment.source == router && segment.destination == web && segment.at < reset.at
-        })
+        .filter(|segment| flow.incoming(segment) && segment.order < reset.order)
         .collect();
     stream(&carried, syn.wrapping_add(1))
 }
@@ -874,24 +818,15 @@ fn request_before_reset(
 /// offers the router's.
 fn assert_module_reset(
     station: &Station,
-    marks: Marks,
+    marks: Window,
     client: SocketAddr,
     page: &str,
     body: &str,
 ) {
     let web = SocketAddrV4::new(station.address(), 80);
     let request = post_request(page, body);
-    let accepted = segments(
-        station.received[marks.received..]
-            .iter()
-            .filter(|received| received.delivery == Delivery::Accepted)
-            .map(|received| (received.at, &received.frame[..])),
-    );
-    let from_module = segments(
-        station.sent[marks.sent..]
-            .iter()
-            .map(|sent| (sent.at, &sent.frame[..])),
-    );
+    let accepted: Vec<_> = marks.accepted(&station.received).collect();
+    let from_module: Vec<_> = marks.sent(station).collect();
     assert_eq!(
         String::from_utf8_lossy(&request_before_reset(web, &accepted, &from_module)),
         request,
@@ -927,16 +862,27 @@ fn a_post_split_inside_its_request_line_is_read_whole() {
     let request = post_request(LIVE_DATA_PAGE, POSTED_FIELDS);
     let (start, rest) = request.as_bytes().split_at(2);
     assert_eq!(start, b"PO", "split inside the method");
-    let segment = |at: u64, source, destination, seq: u32, payload: &[u8]| Segment {
-        at: Duration::from_millis(at),
-        source,
-        destination,
-        seq,
-        syn: false,
-        ack: true,
-        rst: false,
-        payload: payload.to_vec(),
-    };
+    fn segment(
+        order: usize,
+        source: SocketAddrV4,
+        destination: SocketAddrV4,
+        seq: u32,
+        payload: &[u8],
+    ) -> Segment<'_> {
+        Segment {
+            order,
+            source,
+            destination,
+            seq,
+            acknowledgment: 0,
+            syn: false,
+            ack: true,
+            fin: false,
+            rst: false,
+            psh: false,
+            payload,
+        }
+    }
     let end = 1_001 + u32::try_from(request.len()).expect("short");
     let accepted = [
         Segment {
@@ -998,7 +944,7 @@ fn the_web_server_takes_no_tftp_server_or_file_name() {
     station.lan.forward(listener, 80).expect("forward");
     let (before, saved_before) = (working_block(&station), saved_block(&station).to_vec());
     for page in FORM_PAGES {
-        let marks = Marks::of(&station);
+        let marks = Window::start(&station);
         let (sender, receiver) = mpsc::channel();
         thread::spawn(move || {
             let _ = sender.send(post(address, page, POSTED_FIELDS));
