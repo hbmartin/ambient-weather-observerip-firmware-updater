@@ -15,12 +15,13 @@
 //!   Linux under `scripts/netns-run.sh`, whose namespace has 198.18.0.1 and
 //!   198.18.0.100 on its loopback and lets the CLI bind UDP 69.
 
+use observerip_test_support::isolation::take_turn;
 use observerip_test_support::process::Process;
 use std::fs::File;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -73,12 +74,6 @@ const BOOT_LIMIT: Duration = Duration::from_secs(120);
 const AFTER_REBOOT: Duration = Duration::from_secs(10);
 /// Wall time the update test may take to see that much in the capture.
 const AFTER_REBOOT_LIMIT: Duration = Duration::from_secs(60);
-
-/// One test at a time: they all bind the same host ports.
-fn take_turn() -> MutexGuard<'static, ()> {
-    static TURN: Mutex<()> = Mutex::new(());
-    TURN.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The CLI that OBSERVERIP_CLI names, or else one built into a target
 /// directory of its own, so that the nested Cargo does not wait on the lock of

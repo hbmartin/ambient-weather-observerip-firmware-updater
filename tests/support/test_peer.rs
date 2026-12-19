@@ -11,6 +11,8 @@
 //! peer is dropped or does not finish within its script's limit. Dropping the
 //! peer cancels it and waits for its threads, which closes its sockets.
 
+use crate::supervisor::{self, SETTLE_LIMIT, Signals};
+use crate::supervisor::{Client, ClientAction, ClientStop};
 use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -18,12 +20,11 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::impairment::{Impairment, Observed, Proxy};
-use crate::strict_client::{self, ClientTiming, ServerState};
+use crate::strict_client::{self, ClientTiming};
 
 /// The 4.6.2 image's Search reply, which the peer fills in for each module.
 const SEARCH_REPLY: &[u8] = include_bytes!("../fixtures/search-reply-4.6.2.bin");
@@ -39,11 +40,6 @@ pub const DROP_SESSION: &[u8] = b"\0\x05\0\0Drop session";
 const POLL: Duration = Duration::from_millis(50);
 /// How long the peer waits for the CLI at each step.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
-/// How long a relay stays after its client exits, for the updater to take the
-/// client's last ACK and exit: the updater's budget for the last block, five
-/// 2 s timers, and a margin.
-const SETTLE_LIMIT: Duration = Duration::from_secs(12);
-
 /// A module the peer answers Searches for.
 #[derive(Clone, Copy, Debug)]
 pub struct Module {
@@ -182,6 +178,7 @@ pub struct ClientRun {
     /// `None` if the command was killed: it ran past its limit, or the peer
     /// was cancelled.
     pub status: Option<ExitStatus>,
+    pub stopped: Option<ClientStop>,
     /// What it wrote to stdout and stderr.
     pub output: String,
     /// The file it wrote, if any.
@@ -219,51 +216,6 @@ impl Report {
                 .all(|(i, a)| a.number == i + 1)
             && earlier.iter().all(|a| a.stop != Stop::Settled))
         .then_some(last)
-    }
-}
-
-/// What the test tells the peer's threads.
-#[derive(Debug, Default)]
-struct Signals {
-    /// The CLI has exited: nothing more will come from it.
-    updater_exited: AtomicBool,
-    /// Stop at once, killing a client the peer runs.
-    cancel: AtomicBool,
-}
-
-impl Signals {
-    fn updater_exited(&self) -> bool {
-        self.updater_exited.load(Ordering::Relaxed)
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-
-    /// The updater as a strict client sees it.
-    fn server_state(&self) -> ServerState {
-        if self.cancelled() {
-            ServerState::Cancelled
-        } else if self.updater_exited() {
-            ServerState::Exited
-        } else {
-            ServerState::Running
-        }
-    }
-
-    /// The CLI has exited or the peer was cancelled: waiting for the CLI is
-    /// over.
-    fn over(&self) -> bool {
-        self.updater_exited() || self.cancelled()
-    }
-
-    /// Waits until the CLI has exited, the peer was cancelled, or `limit`
-    /// passes.
-    fn wait_for_updater(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        while !self.over() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
     }
 }
 
@@ -348,9 +300,13 @@ impl TestPeer {
         self.upgrade.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    pub fn cancel(&self) {
+        self.signals.cancel();
+    }
+
     /// Tells the peer that the CLI has exited.
     pub fn note_updater_exit(&self) {
-        self.signals.updater_exited.store(true, Ordering::Relaxed);
+        self.signals.note_exit();
     }
 
     /// Notes that the CLI has exited, lets the script end on its own, and
@@ -359,15 +315,7 @@ impl TestPeer {
     /// the threads then return. An error from the upgrade thread means the CLI
     /// did not do what the script expected.
     pub fn finish(mut self) -> io::Result<Report> {
-        self.note_updater_exit();
-        let deadline = Instant::now() + self.limit;
-        while !self.is_done() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let timed_out = !self.is_done();
-        if timed_out {
-            self.signals.cancel.store(true, Ordering::Relaxed);
-        }
+        let timed_out = supervisor::finish_peer(&self, self.limit);
         let searches = self
             .search
             .take()
@@ -399,7 +347,7 @@ impl Drop for TestPeer {
     /// Cancels the threads and waits for them, so that the fixed ports are
     /// free for the next test.
     fn drop(&mut self) {
-        self.signals.cancel.store(true, Ordering::Relaxed);
+        self.signals.cancel();
         if let Some(search) = self.search.take() {
             let _ = search.join();
         }
@@ -578,10 +526,9 @@ fn take_upgrade(
             let route = if let Some(proxy) = proxy {
                 // The client may have sent its last ACK just before it
                 // exited: relay until the updater has taken it and exited.
-                signals.wait_for_updater(SETTLE_LIMIT);
                 Route::Relayed {
                     requester: proxy.upstream,
-                    observed: proxy.finish()?,
+                    observed: supervisor::settle(signals, proxy)?,
                 }
             } else {
                 Route::Direct
@@ -678,22 +625,28 @@ fn run_client_with(
         // started, such as QEMU under a driver script.
         .process_group(0)
         .spawn()?;
-    let deadline = Instant::now() + limit;
+    let mut client = Client::start(Instant::now(), limit);
     let mut status = None;
-    let mut marked = false;
+    let mut stopped = None;
     // An error here must not leave the command running: it ends the wait,
     // and is returned once the command is stopped and reaped.
     let mut failed = None;
-    while Instant::now() < deadline && !signals.cancelled() {
-        if !marked && signals.updater_exited() {
-            if let Err(error) = File::create(&marker) {
-                failed = Some(io::Error::new(
-                    error.kind(),
-                    format!("creating {}: {error}", marker.display()),
-                ));
+    loop {
+        match client.observe(Instant::now(), signals.server_state()) {
+            ClientAction::Stop(reason) => {
+                stopped = Some(reason);
                 break;
             }
-            marked = true;
+            ClientAction::Poll => {}
+            ClientAction::MarkExit => {
+                if let Err(error) = File::create(&marker) {
+                    failed = Some(io::Error::new(
+                        error.kind(),
+                        format!("creating {}: {error}", marker.display()),
+                    ));
+                    break;
+                }
+            }
         }
         match child.try_wait() {
             Ok(None) => {}
@@ -740,6 +693,7 @@ fn run_client_with(
     else {
         return Ok(ClientRun {
             status,
+            stopped,
             output: fs::read_to_string(directory.join(CLIENT_LOG)).unwrap_or_default(),
             bytes: fs::read(&output).ok(),
             cleanup_error,
@@ -939,7 +893,7 @@ mod tests {
     #[test]
     fn a_client_finishes_after_the_updater_exits() {
         let signals = Signals::default();
-        signals.updater_exited.store(true, Ordering::Relaxed);
+        signals.note_exit();
         let run = run_client(
             r#"sleep 0.3; printf x > "$3""#,
             NOWHERE,
@@ -988,7 +942,7 @@ mod tests {
             thread::sleep(SEVERAL_POLLS);
             assert!(!directory.join(UPDATER_EXITED).exists(), "an early marker");
             assert!(!directory.join(CLIENT_OUTPUT).exists(), "it did not wait");
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         })
         .unwrap();
@@ -1018,12 +972,13 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.cancel.store(true, Ordering::Relaxed);
+            signals.cancel();
             client.join().expect("the client thread")
         })
         .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "{run:?}");
         assert_eq!(run.status, None);
+        assert_eq!(run.stopped, Some(ClientStop::Cancelled));
         assert_eq!(run.cleanup_error, None);
         assert_released_writes_nothing(&directory);
     }
@@ -1057,7 +1012,7 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         });
         let error = result.unwrap_err();
@@ -1092,7 +1047,7 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         });
         let error = result.unwrap_err().to_string();

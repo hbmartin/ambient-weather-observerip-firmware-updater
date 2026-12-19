@@ -22,17 +22,18 @@ mod strict_client;
 #[path = "support/test_peer.rs"]
 mod test_peer;
 
-use observerip_test_support::process::{Ended, Process};
+#[path = "support/supervisor.rs"]
+mod supervisor;
+use observerip_test_support::isolation::take_turn;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use supervisor::{CLI_LIMIT, Termination, run_cli};
 
 use impairment::Impairment;
 use strict_client::ClientTiming;
@@ -49,9 +50,7 @@ const ELSEWHERE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 77);
 const IMAGE_NAME: &str = "test-image.bin";
 /// Three full blocks and a short one.
 const IMAGE_LEN: usize = 3 * 512 + 100;
-const CLI_LIMIT: Duration = Duration::from_secs(90);
-/// How long the CLI may keep running once the peer is done with it.
-const CLI_GRACE: Duration = Duration::from_secs(5);
+
 const TFTP_PORT: u16 = 69;
 /// How the CLI's stderr ends while it waits for a read request.
 const WAITING: &str = "Waiting for a new read request (Ctrl-C to stop).\n";
@@ -101,14 +100,6 @@ fn network() -> Network {
     }
 }
 
-/// Serializes the tests that use the CLI's fixed ports. Take it before
-/// starting a peer, so that the peer's sockets close before the next test's
-/// turn. [`network`]'s sandbox check uses ephemeral ports and needs no turn.
-fn take_turn() -> MutexGuard<'static, ()> {
-    static PORTS: Mutex<()> = Mutex::new(());
-    PORTS.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 /// Fails with instructions unless this process may bind UDP 69 on `host`.
 /// Under `scripts/netns-run.sh` the CLI runs as root in its namespace.
 fn require_tftp_port(network: &Network) {
@@ -128,17 +119,6 @@ fn module(mac: [u8; 6], address: Ipv4Addr, name: &'static str) -> Module {
     Module { mac, address, name }
 }
 
-/// How a CLI run ended, judged from its reaped status. A CLI still running at
-/// its limit fails the test instead.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Termination {
-    /// It exited on its own, or a signal other than the runner's ended it.
-    Exited,
-    /// The runner killed it, still running [`CLI_GRACE`] after the peer was
-    /// done.
-    StoppedAfterPeer,
-}
-
 /// Runs the CLI with `args` under the network's wrapper, failing if it runs
 /// past [`CLI_LIMIT`].
 fn observerip(network: &Network, args: &[&str]) -> Output {
@@ -148,7 +128,7 @@ fn observerip(network: &Network, args: &[&str]) -> Output {
 }
 
 /// Runs the CLI with `args` under the network's wrapper, failing past
-/// `limit`. The CLI is killed if it is still running [`CLI_GRACE`] after
+/// `limit`. The CLI is killed if it is still running the grace period after
 /// `peer` is done, and `peer` is told when it has exited.
 fn observerip_within(
     network: &Network,
@@ -160,55 +140,6 @@ fn observerip_within(
         .launcher
         .command(Path::new(env!("CARGO_BIN_EXE_observerip")));
     run_cli(command.args(args), limit, args, peer)
-}
-
-/// Runs `command` until it exits, or until [`CLI_GRACE`] after `peer` is
-/// done, and tells `peer` when it has exited. Fails if the runner had to kill
-/// it at `limit`, which the CLI reaches only when the peer has hung: a CLI
-/// that exited on its own by then counts as exited.
-fn run_cli(
-    command: &mut Command,
-    limit: Duration,
-    args: &[&str],
-    peer: Option<&TestPeer>,
-) -> (Output, Termination) {
-    let mut child = Process::spawn("observerip", command);
-    let deadline = Instant::now() + limit;
-    let mut peer_done = None;
-    let ended = loop {
-        if !child.running() {
-            break (
-                child.finish().expect("reaping observerip").0,
-                Termination::Exited,
-            );
-        }
-        let now = Instant::now();
-        if peer.is_some_and(TestPeer::is_done) {
-            let since = *peer_done.get_or_insert(now);
-            if now > since + CLI_GRACE {
-                let (output, ended) = child.finish().expect("reaping observerip");
-                let termination = match ended {
-                    Ended::Killed => Termination::StoppedAfterPeer,
-                    Ended::Exited => Termination::Exited,
-                };
-                break (output, termination);
-            }
-        }
-        if now > deadline {
-            let (output, ended) = child.finish().expect("reaping observerip");
-            assert_eq!(
-                ended,
-                Ended::Exited,
-                "observerip {args:?} ran past {limit:?}: {output:?}"
-            );
-            break (output, Termination::Exited);
-        }
-        thread::sleep(Duration::from_millis(20));
-    };
-    if let Some(peer) = peer {
-        peer.note_updater_exit();
-    }
-    ended
 }
 
 fn text(bytes: &[u8]) -> &str {
@@ -278,10 +209,7 @@ fn update_image(network: &Network, modules: Vec<Module>, script: Script, len: us
     let path = run_directory().join(IMAGE_NAME);
     fs::write(&path, &image).expect("writing the image");
     // The CLI waits as long as a slow client may take, and a little more.
-    let limit = match &script {
-        Script::Client { limit, .. } => CLI_LIMIT.max(*limit + CLI_GRACE * 6),
-        _ => CLI_LIMIT,
-    };
+    let limit = supervisor::run_limit(&script);
     let peer = TestPeer::start(
         network.search_bind,
         network.peer,
@@ -1213,7 +1141,8 @@ fn tftp_clients_fetch_every_byte() {
             .unwrap();
             if !succeeded {
                 failures.push(format!(
-                    "{name}, {len} bytes: the client did not finish: {exit}"
+                    "{name}, {len} bytes: the client did not finish: {exit}, stop reason {:?}",
+                    client.stopped
                 ));
             }
             if let Some(error) = &client.cleanup_error {
