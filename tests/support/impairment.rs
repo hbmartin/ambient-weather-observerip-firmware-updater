@@ -100,13 +100,15 @@ pub struct Observed {
 }
 
 enum Shutdown {
-    Finish,
+    Finish(Instant),
     Cancel,
 }
 
 // On macOS a successful loopback send can precede delivery to the receiving
 // socket. Allow a pending final ACK a bounded interval to reach the relay.
 const ACK_DRAIN: Duration = Duration::from_millis(50);
+// A busy socket must not keep finish() waiting forever for an idle pass.
+const DRAIN_LIMIT: Duration = Duration::from_secs(1);
 
 pub struct Proxy {
     /// Where the client sends its read request.
@@ -172,37 +174,22 @@ impl Proxy {
         let request = sockets[REQUEST].local_addr()?;
         let upstream = sockets[UPSTREAM].local_addr()?;
         let (stop, shutdown) = mpsc::channel();
-        let relay = {
-            let relay = Relay {
-                sockets,
-                server,
-                impairment,
-                generator: Generator(seed),
-                queue: BinaryHeap::new(),
-                sequence: 0,
-                reorder,
-                held_back: None,
-                lose_end,
-                error_lost: false,
-                server_transfer: None,
-                final_block: None,
-                observed: Observed::default(),
-            };
-            thread::spawn(move || relay.run(shutdown))
-        };
+        let relay = Relay::new(sockets, server, impairment, seed, reorder, lose_end);
         Ok(Self {
             request,
             upstream,
             stop,
-            relay: Some(relay),
+            relay: Some(thread::spawn(move || relay.run(shutdown))),
         })
     }
 
     /// Drains queued traffic and allows an in-flight final ACK up to
     /// [`ACK_DRAIN`] to arrive, then stops, discards
     /// the datagrams it still holds back, and returns what it saw and did.
+    /// Returns [`io::ErrorKind::TimedOut`] if traffic keeps the relay busy
+    /// for [`DRAIN_LIMIT`], since its observations may then be incomplete.
     pub fn finish(mut self) -> io::Result<Observed> {
-        let _ = self.stop.send(Shutdown::Finish);
+        let _ = self.stop.send(Shutdown::Finish(Instant::now()));
         self.relay
             .take()
             .expect("running")
@@ -259,6 +246,31 @@ struct Relay {
 }
 
 impl Relay {
+    fn new(
+        sockets: [UdpSocket; 3],
+        server: SocketAddr,
+        impairment: Impairment,
+        seed: u64,
+        reorder: Option<Reorder>,
+        lose_end: bool,
+    ) -> Self {
+        Self {
+            sockets,
+            server,
+            impairment,
+            generator: Generator(seed),
+            queue: BinaryHeap::new(),
+            sequence: 0,
+            reorder,
+            held_back: None,
+            lose_end,
+            error_lost: false,
+            server_transfer: None,
+            final_block: None,
+            observed: Observed::default(),
+        }
+    }
+
     fn run(mut self, stop: mpsc::Receiver<Shutdown>) -> io::Result<Observed> {
         let mut finishing = None;
         let mut client = None;
@@ -269,7 +281,7 @@ impl Relay {
             // finds them all empty has relayed everything sent before it.
             if finishing.is_none() {
                 match stop.try_recv() {
-                    Ok(Shutdown::Finish) => finishing = Some(Instant::now()),
+                    Ok(Shutdown::Finish(start)) => finishing = Some(start),
                     Ok(Shutdown::Cancel) | Err(mpsc::TryRecvError::Disconnected) => {
                         return Ok(self.observed);
                     }
@@ -332,14 +344,20 @@ impl Relay {
                 let Reverse(held) = self.queue.pop().expect("peeked");
                 self.send(held.via, held.to, &held.bytes);
             }
-            if idle {
-                if let Some(start) = finishing
-                    && (self.final_block.is_none()
-                        || self.observed.final_acknowledged
-                        || start.elapsed() >= ACK_DRAIN)
-                {
+            if let Some(start) = finishing {
+                let elapsed = start.elapsed();
+                let pending_ack = self.final_block.is_some() && !self.observed.final_acknowledged;
+                if idle && (!pending_ack || elapsed >= ACK_DRAIN) {
                     return Ok(self.observed);
                 }
+                if elapsed >= DRAIN_LIMIT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "relay still busy at shutdown, observations incomplete",
+                    ));
+                }
+            }
+            if idle {
                 thread::sleep(Duration::from_millis(1));
             }
         }
@@ -479,6 +497,36 @@ mod tests {
         let mut buffer = [0; 1500];
         let (len, from) = socket.recv_from(&mut buffer).unwrap();
         (buffer[..len].to_vec(), from)
+    }
+
+    #[test]
+    fn a_busy_pass_at_the_drain_limit_reports_incomplete_observations() {
+        let sockets = [socket(), socket(), socket()];
+        let server = socket();
+        // Queue one datagram before the pass. A quiet pass would hide the
+        // bug, and a live flood would depend on the scheduler.
+        server
+            .send_to(b"busy", sockets[REQUEST].local_addr().unwrap())
+            .unwrap();
+        sockets[REQUEST].peek_from(&mut [0; 4]).unwrap();
+        for socket in &sockets {
+            socket.set_nonblocking(true).unwrap();
+        }
+        let relay = Relay::new(
+            sockets,
+            server.local_addr().unwrap(),
+            Impairment::NONE,
+            0,
+            None,
+            false,
+        );
+        let (stop, shutdown) = mpsc::channel();
+        stop.send(Shutdown::Finish(Instant::now() - DRAIN_LIMIT))
+            .unwrap();
+        assert_eq!(
+            relay.run(shutdown).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 
     /// A client that sends its last ACK and exits at once: finishing the
