@@ -405,6 +405,63 @@ fn trace_keeps_the_executed_bytes_after_a_flash_remap() {
 }
 
 #[test]
+fn a_reboot_is_printed_only_if_it_precedes_the_fault() {
+    let directory = ScratchDir::new("reboot-trace");
+    let firmware = firmware(&directory, 0x30);
+    let boot = directory.path().join("loader.bin");
+    for (program, pc, counters, earlier) in [
+        (
+            &[
+                0x75u8, 0x99, b'X', 0x30, 0x99, 0xfd, 0x75, 0x8f, 2, 0x75, 0x87, 1,
+            ][..],
+            "000009",
+            "31 instructions, 120 clocks",
+            false,
+        ),
+        (
+            &[
+                0xe5, 0x31, 0x70, 13, 0x75, 0x31, 1, 0x75, 0x99, b'X', 0x30, 0x99, 0xfd, 0x75,
+                0x8f, 2, 0, 0x75, 0x87, 1,
+            ][..],
+            "000011",
+            "35 instructions, 125 clocks",
+            true,
+        ),
+    ] {
+        fs::write(&boot, program).unwrap();
+        for len in ["0", "2"] {
+            let state = directory.path().join(format!("{pc}-{len}.flash"));
+            let (output, diagnostics) = diag(
+                sim()
+                    .arg("run")
+                    .arg(&firmware)
+                    .arg("--boot-image")
+                    .arg(&boot)
+                    .arg("--flash-state")
+                    .arg(&state)
+                    .args(["--trace", len]),
+            );
+            assert!(!output.status.success(), "{diagnostics}");
+            assert_eq!(output.stdout, b"X");
+            assert!(diagnostics.contains(counters), "{diagnostics}");
+            assert!(
+                diagnostics.contains(&format!("instruction at 0x{pc}: unsupported STOP/PMM")),
+                "{diagnostics}"
+            );
+            assert_eq!(diagnostics.contains("software reboot"), earlier);
+            if earlier {
+                assert!(
+                    diagnostics
+                        .starts_with("observerip-sim: software reboot after 32 instructions")
+                );
+            }
+            assert_eq!(diagnostics.contains(&format!("{pc}  75 87 01")), len == "2");
+            assert_eq!(&fs::read(state).unwrap()[..program.len()], program);
+        }
+    }
+}
+
+#[test]
 fn trace_includes_the_instruction_that_faulted() {
     let directory = ScratchDir::new("fault-trace");
     let firmware = firmware(&directory, 0x30);
