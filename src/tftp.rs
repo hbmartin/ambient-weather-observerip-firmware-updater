@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 use crate::firmware::FirmwareImage;
 
+// The standalone parser fuzz crate includes this file by path too.
+#[path = "tftp/session.rs"]
+mod session;
+use session::{Action, Session, Transmission};
+
 pub(crate) const LISTEN_PORT: u16 = 69;
 const BLOCK_SIZE: usize = 512;
 const HEADER_LEN: usize = 4;
@@ -315,10 +320,8 @@ fn wait_for_read_request(
                 "timed out waiting for a TFTP read request",
             )
         })?;
-        if datagram.port == Port::Listener
-            && let Some(filename) = read_request_filename(&datagram.bytes)
-        {
-            return Ok((datagram.from, filename));
+        if let Some(request) = session::request(datagram) {
+            return Ok(request);
         }
     }
 }
@@ -372,57 +375,44 @@ pub(crate) fn run_session(
     firmware: &FirmwareImage,
     timing: Timing,
 ) -> io::Result<SessionEnd> {
+    let mut state = Session::new(peer, firmware, timing);
     let mut data = [0; HEADER_LEN + BLOCK_SIZE];
     data[..2].copy_from_slice(&DATA);
-    let mut timeouts = 0;
-    let payloads = firmware.bytes().chunks(BLOCK_SIZE).chain([&[][..]]);
-    for (block, payload) in (1..=u16::MAX).zip(payloads) {
-        data[2..HEADER_LEN].copy_from_slice(&block.to_be_bytes());
-        data[HEADER_LEN..HEADER_LEN + payload.len()].copy_from_slice(payload);
-        let packet = &data[..HEADER_LEN + payload.len()];
-        let mut send_error = None;
-        let acknowledged_by = 'await_ack: loop {
-            send_data(session, peer, packet, &mut send_error);
-            let deadline = session.now() + timing.retransmit_interval;
-            let mut resent_early = false;
-            // At the deadline, datagrams already in the inbox are handled before a timeout counts.
-            // As with Windows timer messages, a steady stream of them can delay the timeout.
-            while let Some(Datagram { bytes, from, .. }) = session.receive_until(Some(deadline))? {
-                match read_reply(&bytes, from, peer, block) {
-                    Some(Reply::Acknowledged) => break 'await_ack from,
-                    Some(Reply::LaterBlock) if !resent_early && session.now() < deadline => {
-                        // A later ACK can prompt a resend without extending the deadline.
-                        send_data(session, peer, packet, &mut send_error);
-                        resent_early = true;
-                    }
-                    Some(Reply::PeerError { code, message }) => {
-                        return Err(peer_abort(from, code, &message));
-                    }
-                    _ => {}
-                }
+    let mut action = Action::Send(Transmission::Ordinary);
+    loop {
+        action = match action {
+            Action::Send(send) => {
+                let (block, payload) = state.data();
+                data[2..HEADER_LEN].copy_from_slice(&block.to_be_bytes());
+                let len = HEADER_LEN + payload.len();
+                data[HEADER_LEN..len].copy_from_slice(payload);
+                let error = session
+                    .send_to(&data[..len], peer)
+                    .err()
+                    .map(|e| e.to_string());
+                state.sent(send, error, session.now())
             }
-            timeouts += 1;
-            if timeouts >= timing.timeouts_per_session {
-                // Both vendor apps ignore send failures.
-                let _ = session.send_to(DROP_SESSION, peer);
-                return Ok(SessionEnd::Dropped { block, send_error });
+            // The inbox drains queued replies before declaring a timeout.
+            Action::Wait(wait) => match session.receive_until(Some(wait.deadline))? {
+                Some(packet) => {
+                    let reply = state.classify(&packet);
+                    state.received(wait, packet.from, reply, session.now())
+                }
+                None => state.timeout(),
+            },
+            Action::Abort {
+                from,
+                code,
+                message,
+            } => return Err(peer_abort(from, code, &message)),
+            Action::Finish(end) => {
+                if matches!(end, SessionEnd::Dropped { .. }) {
+                    // Both vendor apps ignore failures sending the drop notice.
+                    let _ = session.send_to(DROP_SESSION, peer);
+                }
+                return Ok(end);
             }
         };
-        if payload.len() < BLOCK_SIZE {
-            return Ok(SessionEnd::Completed { acknowledged_by });
-        }
-    }
-    Err(io::Error::other("firmware exceeds the TFTP block count"))
-}
-
-fn send_data(
-    session: &mut impl SessionIo,
-    peer: SocketAddr,
-    packet: &[u8],
-    send_error: &mut Option<String>,
-) {
-    if let Err(error) = session.send_to(packet, peer) {
-        *send_error = Some(error.to_string());
     }
 }
 
