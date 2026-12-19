@@ -1,4 +1,4 @@
-//! The stock image on a [`Machine`] and a [`VirtualLan`] in this process, for
+//! The stock image on a [`Runner`] and a [`VirtualLan`] in this process, for
 //! tests that put frames on the module's wire themselves and read what the
 //! module sends. Unlike a `--forward` run it does not keep to real time: no
 //! host program waits on it.
@@ -14,9 +14,9 @@ use std::time::Duration;
 use observerip_sim::board::{Board, Reset, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::image::FirmwareImage;
-use observerip_sim::machine::Machine;
 use observerip_sim::net::{self, DEFAULT_LEASE, Event, ROUTER_MAC, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
+use observerip_sim::runner::Runner;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
     EthernetAddress, EthernetFrame, EthernetProtocol, EthernetRepr, IpAddress, IpProtocol,
@@ -174,9 +174,8 @@ impl net::Station for Tap<'_> {
 }
 
 pub struct Station {
-    pub machine: Machine,
+    pub runner: Runner,
     pub lan: VirtualLan,
-    next_poll: u64,
     pub console: String,
     pub resets: Vec<(Duration, Reset)>,
     /// The frames the module sent, those the wire filter lost included.
@@ -191,8 +190,6 @@ pub struct Station {
 
 impl Station {
     pub const CLOCK: SystemClock = SystemClock::Mhz100;
-    /// Clocks per millisecond of simulated time, the LAN's poll interval.
-    const POLL_CLOCKS: u64 = 100_000;
     /// Simulated time the image may take to boot and lease its address.
     pub const BOOT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -205,9 +202,8 @@ impl Station {
         );
         board.set_mac_address(mac);
         let mut station = Self {
-            machine: Machine::new(board),
+            runner: Runner::new(board).with_lan(),
             lan: VirtualLan::new(DEFAULT_LEASE),
-            next_poll: 0,
             console: String::new(),
             resets: Vec::new(),
             sent: Vec::new(),
@@ -230,10 +226,7 @@ impl Station {
 
     /// Simulated time since power-on.
     pub fn now(&self) -> Duration {
-        // In u128: clocks times 10^9 passes u64 after about 184 s at 100 MHz.
-        let nanos =
-            u128::from(self.machine.cpu().clocks()) * 1_000_000_000 / u128::from(Self::CLOCK.hz());
-        Duration::from_nanos(u64::try_from(nanos).expect("under 584 years"))
+        self.runner.now()
     }
 
     /// Passes every frame on the wire through `filter` from now on, which loses
@@ -249,22 +242,20 @@ impl Station {
 
     /// Runs one step, polling the LAN once per millisecond of simulated time.
     pub fn step(&mut self) {
-        let result = self.machine.step();
-        if let Some(reset) = self.machine.take_reset() {
+        let report = self.runner.step();
+        if let Some(reset) = report.reset {
             self.resets.push((self.now(), reset));
         }
-        if let Err(error) = result {
+        if let Err(error) = report.result {
             self.drain_console();
             panic!("{error} {}", self.report());
         }
-        let clocks = self.machine.cpu().clocks();
-        if clocks < self.next_poll {
+        let Some(poll) = report.poll else {
             return;
-        }
-        self.next_poll = clocks + Self::POLL_CLOCKS;
-        let now = self.now();
+        };
+        let now = poll.at;
         let mut tap = Tap {
-            board: self.machine.board_mut(),
+            board: self.runner.board_mut(),
             sent: &mut self.sent,
             received: &mut self.received,
             filter: &mut self.filter,
@@ -276,7 +267,7 @@ impl Station {
     }
 
     fn drain_console(&mut self) {
-        let output = self.machine.board_mut().uart0_mut().take_output();
+        let output = self.runner.board_mut().uart0_mut().take_output();
         self.console.push_str(&String::from_utf8_lossy(&output));
     }
 
@@ -299,7 +290,7 @@ impl Station {
 
     /// Offers `frame` to the module's MAC.
     pub fn inject(&mut self, frame: &[u8]) -> Delivery {
-        let delivery = self.machine.board_mut().receive_frame(frame);
+        let delivery = self.runner.board_mut().receive_frame(frame);
         self.received.push(Received {
             at: self.now(),
             frame: frame.to_vec(),
