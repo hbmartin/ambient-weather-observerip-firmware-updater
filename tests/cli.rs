@@ -665,12 +665,12 @@ fn update_serves_every_byte_to_the_module_that_asks() {
     let (request, source) = report.upgrade.clone().expect("an Upgrade request");
     assert_eq!(request, upgrade_request(&network, "Backyard"));
     assert_eq!(source, SocketAddr::from((network.host, 25_125)));
-    let [ref session] = report.sessions[..] else {
+    let [ref session] = report.attempts[..] else {
         panic!("one session: {report:?}");
     };
     let requester = session.requester;
     assert!(
-        session.complete && session.bytes == image,
+        session.final_ack_sent && session.bytes == image,
         "the image arrived changed"
     );
     assert_output(
@@ -696,10 +696,11 @@ fn update_stops_when_the_module_aborts_the_transfer() {
             message: "Disk full",
         },
     );
-    let [ref session] = report.sessions[..] else {
+    let [ref session] = report.attempts[..] else {
         panic!("one session: {report:?}");
     };
     let requester = session.requester;
+    assert_eq!(session.stop, Stop::Aborted);
     assert_output(
         &output,
         1,
@@ -728,17 +729,18 @@ fn update_drops_a_stalled_session_then_serves_a_fresh_read_request() {
         vec![module(TARGET, network.peer, "Backyard")],
         Script::Stall { block: 2 },
     );
-    let [ref partial, ref fresh] = report.sessions[..] else {
+    let [ref partial, ref fresh] = report.attempts[..] else {
         panic!("two sessions: {report:?}");
     };
     assert_eq!(partial.bytes[..], image[..512]);
     assert!(
-        fresh.complete && fresh.bytes == image,
+        fresh.final_ack_sent && fresh.bytes == image,
         "the image arrived changed"
     );
     let (stalled, fresh) = (partial.requester, fresh.requester);
-    assert_eq!(report.stalled_copies, 5, "block 2 and four resends");
-    assert_eq!(report.errors, [DROP_SESSION]);
+    assert_eq!(partial.stalled_copies, 5, "block 2 and four resends");
+    assert_eq!(partial.error.as_deref(), Some(DROP_SESSION));
+    assert_eq!(partial.stop, Stop::Dropped);
     assert_output(
         &output,
         0,
@@ -809,14 +811,14 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
         let reported = stdout.starts_with("Transfer complete");
         assert!(
             report
-                .relayed
+                .attempts
                 .iter()
-                .all(|relayed| relayed.transfer_id_changes == 0),
+                .all(|a| a.relay.as_ref().is_some_and(|r| r.transfer_id_changes == 0)),
             "seed {seed}: the CLI changed its transfer ID: {report:?}"
         );
         assert!(
             report
-                .sessions
+                .attempts
                 .iter()
                 .any(|session| !session.bytes.is_empty()),
             "seed {seed}: the client received no DATA: {report:?}"
@@ -833,22 +835,20 @@ fn update_reports_completion_only_after_every_byte_through_an_impaired_link() {
                 text(&output.stderr).ends_with(WAITING),
                 "seed {seed}: {output:?}"
             );
-            assert_eq!(report.stops.len(), report.sessions.len(), "seed {seed}");
+            assert!(
+                report.attempts.iter().all(|a| a.stop != Stop::Settled),
+                "seed {seed}"
+            );
             continue;
         }
         assert_eq!(termination, Termination::Exited, "seed {seed}");
         assert!(output.status.success(), "seed {seed}: {output:?}");
         completions += 1;
-        // Every session before the last ended without the CLI's exit; the
-        // last one settled when the CLI exited, with no stop of its own.
-        assert_eq!(
-            report.stops.len() + 1,
-            report.sessions.len(),
-            "seed {seed}: the last session did not settle: {report:?}"
-        );
-        let last = report.sessions.last().expect("a session");
+        let last = report
+            .settled()
+            .unwrap_or_else(|| panic!("seed {seed} did not settle: {report:?}"));
         assert!(
-            last.complete && last.bytes == image,
+            last.final_ack_sent && last.bytes == image,
             "seed {seed}: completion reported for a requester without every byte: {report:?}"
         );
         assert_eq!(stdout, completed(last.requester), "seed {seed}");
@@ -882,15 +882,22 @@ fn update_serves_a_fresh_request_after_the_last_ack_and_the_drop_are_lost() {
             lose_first_end: true,
         },
     );
-    let [ref unresolved, ref fresh] = report.sessions[..] else {
+    let [ref unresolved, ref fresh] = report.attempts[..] else {
         panic!("two sessions: {report:?}");
     };
-    assert_eq!(report.stops, [Stop::Unresolved], "{report:?}");
-    assert!(report.errors.is_empty(), "the proxy lost the only ERROR");
+    assert_eq!(unresolved.stop, Stop::Unresolved);
+    assert_eq!(report.settled().unwrap().number, 2);
+    assert!(
+        report.attempts.iter().all(|a| a.error.is_none()),
+        "the proxy lost the only ERROR"
+    );
     for session in [unresolved, fresh] {
-        assert!(session.complete && session.bytes == image, "{report:?}");
+        assert!(
+            session.final_ack_sent && session.bytes == image,
+            "{report:?}"
+        );
     }
-    let relayed = &report.relayed[0];
+    let relayed = unresolved.relay.as_ref().unwrap();
     assert!(relayed.final_acknowledged, "{relayed:?}");
     assert_eq!(
         relayed.lost_error.as_deref(),
@@ -937,7 +944,8 @@ fn update_waits_for_a_client_that_writes_after_its_last_ack() {
             limit: Duration::from_secs(30),
         },
     );
-    let client = report.client.as_ref().expect("the client ran");
+    let external = report.external.as_ref().expect("the client ran");
+    let client = &external.run;
     assert!(
         client.status.is_some_and(|status| status.success()),
         "{client:?}"
@@ -945,10 +953,10 @@ fn update_waits_for_a_client_that_writes_after_its_last_ack() {
     assert_eq!(client.cleanup_error, None);
     assert!(client.bytes.as_deref() == Some(&image[..]), "{client:?}");
     assert_eq!(termination, Termination::Exited);
-    assert!(
-        text(&output.stdout).starts_with("Transfer complete"),
-        "{output:?}"
-    );
+    let test_peer::Route::Relayed { requester, .. } = &external.route else {
+        panic!("expected the curl relay");
+    };
+    assert_eq!(text(&output.stdout), completed(*requester));
     assert!(output.status.success(), "{output:?}");
 }
 
@@ -1254,8 +1262,9 @@ fn tftp_clients_fetch_every_byte() {
                 },
                 len,
             );
-            let client = report.client.as_ref().expect("the client ran");
-            let relayed = report.relayed.first();
+            let external = report.external.as_ref().expect("the client ran");
+            let client = &external.run;
+            let relayed = external.route.observation();
             let final_acknowledged = relayed.map(|relayed| relayed.final_acknowledged);
             let request = relayed
                 .and_then(|relayed| relayed.request.as_deref())

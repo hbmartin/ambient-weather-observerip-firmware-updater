@@ -117,10 +117,15 @@ pub enum Script {
     },
 }
 
-/// Why a session of [`Script::Impaired`] ended without the updater's exit,
-/// so that the peer started another.
+/// How the scripted client ended its read attempt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
+    /// The direct client sent its final acknowledgment.
+    FinalAck,
+    /// The direct client sent an ERROR.
+    Aborted,
+    /// The client finished receiving and observed the updater exit.
+    Settled,
     /// The strict client heard nothing for its give-up time.
     GaveUp,
     /// The updater sent its Drop session ERROR.
@@ -132,14 +137,43 @@ pub enum Stop {
     UpdaterExited,
 }
 
-/// One read session.
+/// One scripted read attempt. Only the CLI can say whether it accepted an ACK.
 #[derive(Debug)]
-pub struct Session {
-    /// The requester the updater saw.
+pub struct Attempt {
+    pub number: usize,
     pub requester: SocketAddr,
     pub bytes: Vec<u8>,
-    /// The last block arrived and was acknowledged.
-    pub complete: bool,
+    pub final_ack_sent: bool,
+    pub stop: Stop,
+    pub relay: Option<Observed>,
+    pub stalled_copies: usize,
+    pub error: Option<Vec<u8>>,
+}
+
+/// A client command may fail before sending anything. Do not manufacture a
+/// requester for a direct command, or a read for an empty relay trace.
+#[derive(Debug)]
+pub struct External {
+    pub run: ClientRun,
+    pub route: Route,
+}
+
+#[derive(Debug)]
+pub enum Route {
+    Direct,
+    Relayed {
+        requester: SocketAddr,
+        observed: Observed,
+    },
+}
+
+impl Route {
+    pub fn observation(&self) -> Option<&Observed> {
+        match self {
+            Self::Direct => None,
+            Self::Relayed { observed, .. } => Some(observed),
+        }
+    }
 }
 
 /// What a [`Script::Client`] command did.
@@ -162,18 +196,30 @@ pub struct ClientRun {
 pub struct Report {
     /// Where each Search came from.
     pub searches: Vec<SocketAddr>,
-    /// Why each [`Script::Impaired`] session that did not complete ended.
-    pub stops: Vec<Stop>,
-    /// What crossed each proxy or relay, in session order.
-    pub relayed: Vec<Observed>,
     /// The Upgrade request and its source.
     pub upgrade: Option<(Vec<u8>, SocketAddr)>,
-    pub sessions: Vec<Session>,
-    pub client: Option<ClientRun>,
-    /// DATA packets for the stalled block, resends included.
-    pub stalled_copies: usize,
-    /// Every ERROR the updater sent, in order.
-    pub errors: Vec<Vec<u8>>,
+    pub attempts: Vec<Attempt>,
+    pub external: Option<External>,
+}
+
+impl Report {
+    /// A settled read can support a CLI completion claim only for this
+    /// requester and only if all previous attempts ended without settling.
+    pub fn settled(&self) -> Option<&Attempt> {
+        let (last, earlier) = self.attempts.split_last()?;
+        (last.stop == Stop::Settled
+            && last.final_ack_sent
+            && last.error.is_none()
+            && last.relay.as_ref()?.lost_error.is_none()
+            && last.relay.as_ref()?.final_acknowledged
+            && self
+                .attempts
+                .iter()
+                .enumerate()
+                .all(|(i, a)| a.number == i + 1)
+            && earlier.iter().all(|a| a.stop != Stop::Settled))
+        .then_some(last)
+    }
 }
 
 /// What the test tells the peer's threads.
@@ -484,35 +530,33 @@ fn take_upgrade(
                     timing,
                     &|| signals.server_state(),
                 )?;
-                report.sessions.push(Session {
-                    requester: proxy.upstream,
-                    bytes: fetched.bytes,
-                    complete: fetched.complete,
-                });
-                report.relayed.push(proxy.finish()?);
-                let stop = match fetched.error {
-                    // Also when it came while the client dallied: the
-                    // updater never saw the last ACK.
-                    Some(error) if error == DROP_SESSION => {
-                        report.errors.push(error);
-                        Stop::Dropped
-                    }
+                let requester = proxy.upstream;
+                let relay = proxy.finish()?;
+                let stop = match fetched.error.as_deref() {
+                    Some(DROP_SESSION) => Stop::Dropped,
                     Some(error) => {
                         return Err(io::Error::other(format!(
                             "the updater sent {error:02x?}, not its Drop session ERROR"
                         )));
                     }
-                    None if fetched.server_exited => {
-                        report.stops.push(Stop::UpdaterExited);
-                        break;
-                    }
+                    None if fetched.server_exited => Stop::UpdaterExited,
                     None if !fetched.complete => Stop::GaveUp,
-                    // The CLI exited: whether it reported completion is
-                    // for the test to check.
-                    None if fetched.settled => break,
+                    None if fetched.settled => Stop::Settled,
                     None => Stop::Unresolved,
                 };
-                report.stops.push(stop);
+                report.attempts.push(Attempt {
+                    number: session + 1,
+                    requester,
+                    bytes: fetched.bytes,
+                    final_ack_sent: fetched.complete,
+                    stop,
+                    relay: Some(relay),
+                    stalled_copies: 0,
+                    error: fetched.error,
+                });
+                if matches!(stop, Stop::Settled | Stop::UpdaterExited) {
+                    break;
+                }
             }
             if signals.cancelled() {
                 return Err(cancelled());
@@ -530,13 +574,19 @@ fn take_upgrade(
                 None
             };
             let target = proxy.as_ref().map_or(server, |proxy| proxy.request);
-            report.client = Some(run_client(&command, target, &directory, limit, signals)?);
-            if let Some(proxy) = proxy {
+            let run = run_client(&command, target, &directory, limit, signals)?;
+            let route = if let Some(proxy) = proxy {
                 // The client may have sent its last ACK just before it
                 // exited: relay until the updater has taken it and exited.
                 signals.wait_for_updater(SETTLE_LIMIT);
-                report.relayed.push(proxy.finish()?);
-            }
+                Route::Relayed {
+                    requester: proxy.upstream,
+                    observed: proxy.finish()?,
+                }
+            } else {
+                Route::Direct
+            };
+            report.external = Some(External { run, route });
         }
     }
     Ok(report)
@@ -551,12 +601,15 @@ fn fetch_once(
     report: &mut Report,
 ) -> io::Result<()> {
     let client = bind(address, 0)?;
-    let (bytes, complete) = fetch(&client, server, stall, abort, signals, report)?;
-    report.sessions.push(Session {
-        requester: client.local_addr()?,
-        bytes,
-        complete,
-    });
+    let attempt = fetch(
+        &client,
+        server,
+        stall,
+        abort,
+        signals,
+        report.attempts.len() + 1,
+    )?;
+    report.attempts.push(attempt);
     Ok(())
 }
 
@@ -737,10 +790,22 @@ fn fetch(
     stall: Option<u16>,
     abort: Option<(u16, u16, &str)>,
     signals: &Signals,
-    report: &mut Report,
-) -> io::Result<(Vec<u8>, bool)> {
+    number: usize,
+) -> io::Result<Attempt> {
     client.send_to(b"\0\x01peer-request.bin\0octet\0", server)?;
     let mut received = Vec::new();
+    let mut stalled_copies = 0;
+    let requester = client.local_addr()?;
+    let finish = |bytes, stop, stalled_copies, error| Attempt {
+        number,
+        requester,
+        bytes,
+        final_ack_sent: stop == Stop::FinalAck,
+        stop,
+        relay: None,
+        stalled_copies,
+        error,
+    };
     let mut next = 1_u16;
     let deadline = Instant::now() + STEP_LIMIT;
     loop {
@@ -762,14 +827,18 @@ fn fetch(
         match packet.get(..2) {
             Some([0, 3]) if packet.len() >= 4 => {}
             Some([0, 5]) => {
-                report.errors.push(packet);
-                return Ok((received, false));
+                return Ok(finish(
+                    received,
+                    Stop::Dropped,
+                    stalled_copies,
+                    Some(packet),
+                ));
             }
             _ => return Err(io::Error::other(format!("not DATA: {packet:02x?}"))),
         }
         let block = u16::from_be_bytes([packet[2], packet[3]]);
         if stall == Some(block) {
-            report.stalled_copies += 1;
+            stalled_copies += 1;
             continue;
         }
         if let Some((at, code, message)) = abort
@@ -780,7 +849,7 @@ fn fetch(
             error.extend_from_slice(message.as_bytes());
             error.push(0);
             client.send_to(&error, from)?;
-            return Ok((received, false));
+            return Ok(finish(received, Stop::Aborted, stalled_copies, Some(error)));
         }
         if block == next {
             received.extend_from_slice(&packet[4..]);
@@ -788,7 +857,7 @@ fn fetch(
         }
         client.send_to(&[0, 4, packet[2], packet[3]], from)?;
         if block == next.wrapping_sub(1) && packet.len() < 4 + BLOCK_SIZE {
-            return Ok((received, true));
+            return Ok(finish(received, Stop::FinalAck, stalled_copies, None));
         }
     }
 }
@@ -813,6 +882,46 @@ fn receive_once(socket: &UdpSocket) -> io::Result<Option<(Vec<u8>, SocketAddr)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn losing_the_final_ack_leaves_only_the_fresh_attempt_settled() {
+        let attempt = |number: usize, stop| Attempt {
+            number,
+            requester: SocketAddr::from((Ipv4Addr::LOCALHOST, 9000 + number as u16)),
+            bytes: vec![42],
+            final_ack_sent: true,
+            stop,
+            relay: Some(Observed {
+                final_acknowledged: true,
+                lost_error: (number == 1).then(|| DROP_SESSION.to_vec()),
+                ..Observed::default()
+            }),
+            stalled_copies: 0,
+            error: None,
+        };
+        let mut report = Report {
+            attempts: vec![attempt(1, Stop::Unresolved), attempt(2, Stop::Settled)],
+            ..Report::default()
+        };
+        assert_eq!(report.settled().unwrap().requester.port(), 9002);
+        report.attempts.swap(0, 1);
+        assert!(report.settled().is_none());
+        report.attempts.swap(0, 1);
+        let [first, second] = &mut report.attempts[..] else {
+            unreachable!()
+        };
+        std::mem::swap(&mut first.relay, &mut second.relay);
+        assert!(report.settled().is_none());
+        report.attempts[1].relay.as_mut().unwrap().lost_error = None;
+        report.attempts[1]
+            .relay
+            .as_mut()
+            .unwrap()
+            .final_acknowledged = false;
+        assert!(report.settled().is_none());
+        assert!(Route::Direct.observation().is_none());
+        assert!(Report::default().settled().is_none());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
