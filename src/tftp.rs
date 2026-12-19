@@ -92,7 +92,7 @@ pub(crate) enum Reply {
 
 /// The socket a datagram arrived on.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Port {
+pub(crate) enum Port {
     /// UDP port 69, where read requests arrive.
     Listener,
     /// The OS-assigned port that sends DATA.
@@ -109,10 +109,10 @@ impl fmt::Display for Port {
 }
 
 #[derive(Debug)]
-struct Datagram {
-    port: Port,
-    bytes: Vec<u8>,
-    from: SocketAddr,
+pub(crate) struct Datagram {
+    pub(crate) port: Port,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) from: SocketAddr,
 }
 
 /// Datagrams from both sockets, in the order the readers added them. Within one socket that
@@ -259,14 +259,28 @@ fn serve_inbox(
     timing: Timing,
     on_event: &mut impl FnMut(Event),
 ) -> io::Result<TransferCompletion> {
+    run_service(
+        &mut UdpSession { inbox, transfer },
+        firmware,
+        timing,
+        on_event,
+    )
+}
+
+/// Listen and serve successive read sessions on one clock and transfer port.
+pub(crate) fn run_service(
+    session: &mut impl SessionIo,
+    firmware: &FirmwareImage,
+    timing: Timing,
+    on_event: &mut impl FnMut(Event),
+) -> io::Result<TransferCompletion> {
     loop {
-        let (peer, filename) = wait_for_read_request(inbox, timing.request_timeout)?;
+        let (peer, filename) = wait_for_read_request(session, timing.request_timeout)?;
         on_event(Event::ReadRequest {
             from: peer,
             filename,
         });
-        let mut session = UdpSession { inbox, transfer };
-        match run_session(&mut session, peer, firmware, timing)? {
+        match run_session(session, peer, firmware, timing)? {
             SessionEnd::Completed { acknowledged_by } => {
                 return Ok(TransferCompletion {
                     requester: peer,
@@ -290,12 +304,12 @@ fn serve_inbox(
 /// request there starts a session (`0x140008320`). This follows the Mac instead, which acts
 /// only on ACKs at its transfer port (`0x1000040af`), and ignores that read request.
 fn wait_for_read_request(
-    inbox: &Inbox,
+    session: &mut impl SessionIo,
     request_timeout: Option<Duration>,
 ) -> io::Result<(SocketAddr, String)> {
-    let deadline = request_timeout.map(|timeout| Instant::now() + timeout);
+    let deadline = request_timeout.map(|timeout| session.now() + timeout);
     loop {
-        let datagram = inbox.next(deadline)?.ok_or_else(|| {
+        let datagram = session.receive_until(deadline)?.ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
                 "timed out waiting for a TFTP read request",
@@ -320,11 +334,13 @@ pub(crate) fn read_request_filename(packet: &[u8]) -> Option<String> {
     Some(String::from_utf8_lossy(name).into_owned())
 }
 
-/// A read session waits for replies and measures resend deadlines on the same clock.
+/// Listening and active transfers share a clock and an ordered input stream.
+/// An unlimited wait has no deadline. Only a timeout returns an empty result.
+/// A receive failure is always an error.
 pub(crate) trait SessionIo {
     fn now(&self) -> Instant;
     fn send_to(&mut self, packet: &[u8], peer: SocketAddr) -> io::Result<()>;
-    fn receive_until(&mut self, deadline: Instant) -> io::Result<Option<(Vec<u8>, SocketAddr)>>;
+    fn receive_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<Datagram>>;
 }
 
 struct UdpSession<'a> {
@@ -341,9 +357,8 @@ impl SessionIo for UdpSession<'_> {
         self.transfer.send_to(packet, peer).map(|_| ())
     }
 
-    fn receive_until(&mut self, deadline: Instant) -> io::Result<Option<(Vec<u8>, SocketAddr)>> {
-        let received = self.inbox.next(Some(deadline))?;
-        Ok(received.map(|datagram| (datagram.bytes, datagram.from)))
+    fn receive_until(&mut self, deadline: Option<Instant>) -> io::Result<Option<Datagram>> {
+        self.inbox.next(deadline)
     }
 }
 
@@ -372,7 +387,7 @@ pub(crate) fn run_session(
             let mut resent_early = false;
             // At the deadline, datagrams already in the inbox are handled before a timeout counts.
             // As with Windows timer messages, a steady stream of them can delay the timeout.
-            while let Some((bytes, from)) = session.receive_until(deadline)? {
+            while let Some(Datagram { bytes, from, .. }) = session.receive_until(Some(deadline))? {
                 match read_reply(&bytes, from, peer, block) {
                     Some(Reply::Acknowledged) => break 'await_ack from,
                     Some(Reply::LaterBlock) if !resent_early && session.now() < deadline => {
@@ -620,12 +635,17 @@ mod tests {
             datagram(Port::Listener, b"\0\x01boot.bin\0octet\0", requester),
         ]);
 
+        let transfer = loopback_socket();
+        let mut session = UdpSession {
+            inbox: &inbox,
+            transfer: &transfer,
+        };
         assert_eq!(
-            wait_for_read_request(&inbox, Some(Duration::ZERO)).unwrap(),
+            wait_for_read_request(&mut session, Some(Duration::ZERO)).unwrap(),
             (requester, "boot.bin".into())
         );
         assert!(inbox.next(Some(Instant::now())).unwrap().is_none());
-        let error = wait_for_read_request(&inbox, Some(Duration::ZERO)).unwrap_err();
+        let error = wait_for_read_request(&mut session, Some(Duration::ZERO)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
