@@ -50,7 +50,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The updater and simulator CLI suites share a [test launcher](test-support/src/isolation.rs) and [child process owner](test-support/src/process.rs). Both suites take turns on the fixed UDP ports. A mutex serializes threads within each binary and an advisory lock on the test support manifest serializes binaries in the same checkout.
+The updater and simulator CLI suites share a [test launcher](test-support/src/isolation.rs) and [child process owner](test-support/src/process.rs). Both suites take turns on the fixed UDP ports. A mutex serializes threads within each binary. Binaries from the same checkout share a writable lock file in the system temporary directory. If you set `TMPDIR`, use the same local directory with file locking for both suites. The lock requires no writes to the checkout.
 
 [`tests/cli.rs`](tests/cli.rs) runs `observerip` against a test peer. The [supervisor](tests/support/supervisor.rs) keeps a client running after the updater exits so the client can finish writing its file. Each scripted read attempt records the bytes received, any relay observations and how the attempt ended. A client sending its last ACK can still leave the updater waiting for that ACK.
 

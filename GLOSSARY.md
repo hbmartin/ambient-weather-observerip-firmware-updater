@@ -75,6 +75,10 @@ _Avoid_: Lossy link, chaos proxy
 Software that runs an unmodified **Firmware image** the way an **ObserverIP module** would, with no module present.
 _Avoid_: Emulator
 
+**Boot**
+
+For observations in the **Simulator**, the interval from power-on or a reset until the next reset. The runner counts resets to identify each boot, including resets a test injects between steps.
+
 **Boot region**
 
 The flash below the **Firmware image** that holds the module's boot loader. The vendor's **Firmware image** files do not include it.

@@ -219,7 +219,15 @@ impl Station {
             Self::CLOCK,
         );
         board.set_mac_address(mac);
-        let mut station = Self {
+        let mut station = Self::new(board);
+        station.run_until("services and lease", Self::BOOT_LIMIT, |station| {
+            station.console.contains(READY) && station.lan.leased_address().is_some()
+        });
+        station
+    }
+
+    fn new(board: Board) -> Self {
+        Self {
             runner: Runner::new(board).with_lan(),
             lan: VirtualLan::new(DEFAULT_LEASE),
             console: String::new(),
@@ -228,11 +236,7 @@ impl Station {
             received: Vec::new(),
             events: Vec::new(),
             filter: None,
-        };
-        station.run_until("services and lease", Self::BOOT_LIMIT, |station| {
-            station.console.contains(READY) && station.lan.leased_address().is_some()
-        });
-        station
+        }
     }
 
     /// The module's leased address.
@@ -311,7 +315,7 @@ impl Station {
     pub fn inject(&mut self, frame: &[u8]) -> Delivery {
         let delivery = self.runner.board_mut().receive_frame(frame);
         self.received.push(Received {
-            boot: self.resets.len(),
+            boot: self.runner.reset_count(),
             order: self.sent.len() + self.received.len(),
             at: self.now(),
             frame: frame.to_vec(),

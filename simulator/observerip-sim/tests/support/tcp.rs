@@ -37,7 +37,7 @@ impl Window {
             sent: station.sent.len(),
             received: station.received.len(),
             events: station.events.len(),
-            boot: station.resets.len(),
+            boot: station.runner.reset_count(),
         }
     }
 
@@ -111,7 +111,53 @@ impl<'a> Segment<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use observerip_sim::board::{Board, Reset};
+    use observerip_sim::image::FLASH_SIZE;
     use std::time::Duration;
+
+    fn fin_frame(host: u8) -> Vec<u8> {
+        let mut frame = vec![0u8; 54];
+        frame[12..14].copy_from_slice(&[8, 0]);
+        frame[14] = 0x45;
+        frame[17] = 40;
+        frame[23] = 6;
+        frame[26..30].copy_from_slice(&[192, 168, 0, host]);
+        frame[30..34].copy_from_slice(&[192, 168, 0, 100]);
+        frame[34..38].copy_from_slice(&[0x0f, 0xa0, 0, 80]);
+        frame[46] = 0x50;
+        frame[47] = 0x11;
+        frame
+    }
+
+    #[test]
+    fn an_injected_reset_starts_a_new_window_for_both_frame_sources() {
+        let flash = vec![0; FLASH_SIZE].into_boxed_slice();
+        let mut station = Station::new(Board::new(flash, Station::CLOCK));
+        let before = Window::start(&station);
+        let _ = station.runner.inject_reset(Reset::Watchdog);
+        let after = Window::start(&station);
+
+        // An injected reset is already consumed when the first poll runs.
+        let poll = station.runner.step().poll.unwrap();
+        let frame = fin_frame(1);
+        station.received.push(Received {
+            at: poll.at,
+            boot: poll.resets,
+            order: 0,
+            delivery: Delivery::Accepted,
+            frame: frame.clone(),
+        });
+        let _ = station.inject(&frame);
+        let fins = |window: Window| {
+            window
+                .offered(&station.received)
+                .filter(|s| s.fin)
+                .map(|s| s.order)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fins(after), [0, 1]);
+        assert!(fins(before).is_empty());
+    }
 
     #[test]
     fn a_fin_must_reach_the_right_endpoint_in_the_current_boot() {
@@ -119,24 +165,12 @@ mod tests {
             router: "192.168.0.1:4000".parse().unwrap(),
             module: "192.168.0.100:80".parse().unwrap(),
         };
-        let received = |boot, order, delivery, host| {
-            let mut frame = vec![0u8; 54];
-            frame[12..14].copy_from_slice(&[8, 0]);
-            frame[14] = 0x45;
-            frame[17] = 40;
-            frame[23] = 6;
-            frame[26..30].copy_from_slice(&[192, 168, 0, host]);
-            frame[30..34].copy_from_slice(&[192, 168, 0, 100]);
-            frame[34..38].copy_from_slice(&[0x0f, 0xa0, 0, 80]);
-            frame[46] = 0x50;
-            frame[47] = 0x11;
-            Received {
-                at: Duration::ZERO,
-                boot,
-                order,
-                delivery,
-                frame,
-            }
+        let received = |boot, order, delivery, host| Received {
+            at: Duration::ZERO,
+            boot,
+            order,
+            delivery,
+            frame: fin_frame(host),
         };
         let log = [
             received(0, 0, Delivery::Accepted, 1),
