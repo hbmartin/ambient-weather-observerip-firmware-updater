@@ -311,4 +311,12 @@ mod tests {
         assert_eq!(pace(ms(10), ms(16)), Pace::Wait(ms(6)));
         assert_eq!(pace(ms(10), ms(4)), Pace::GiveUp(ms(6)));
     }
+    #[test]
+    fn pacing_waits_when_ahead_and_gives_up_lost_time() {
+        let ms = Duration::from_millis;
+        assert_eq!(pace(ms(100), ms(150)), Pace::Wait(ms(50)));
+        assert_eq!(pace(ms(100), ms(103)), Pace::Continue);
+        assert_eq!(pace(ms(100), ms(97)), Pace::Continue);
+        assert_eq!(pace(ms(900), ms(150)), Pace::GiveUp(ms(750)));
+    }
 }

@@ -20,10 +20,10 @@ use observerip_sim::boot::BootRegion;
 use observerip_sim::cpu::{AddressMode, Interrupt, Registers, Step};
 use observerip_sim::disasm;
 use observerip_sim::image::{ENTRY_ADDRESS, ERASED, FLASH_SIZE, FirmwareImage};
-use observerip_sim::machine::{Machine, StepError};
 use observerip_sim::net::dhcp::Lease;
 use observerip_sim::net::{DEFAULT_LEASE, MAX_ROUTER_ACK_DELAY, UdpDestination, VirtualLan};
 use observerip_sim::periph::toe::RingEnd;
+use observerip_sim::runner::{Pace, Runner, pace};
 
 const USAGE: &str = "\
 Usage:
@@ -94,13 +94,6 @@ arrived since it last did. It needs --forward.
 saved with an earlier one (before the FARM reset fix or the watchdog reset handling).";
 
 const DEFAULT_MAX_INSTRUCTIONS: u64 = 100_000_000;
-
-/// Simulated time between virtual LAN polls.
-const LAN_POLL_INTERVAL: Duration = Duration::from_millis(1);
-
-/// How far simulated time may run ahead of or behind real time before the run
-/// waits or gives up the lost time.
-const PACING_SLACK: Duration = Duration::from_millis(5);
 
 /// The SYSCK_SEL setting `docs/DEVICE.md` reports for the ObserverIP's SoC.
 const DEFAULT_CLOCK: SystemClock = SystemClock::Mhz100;
@@ -716,9 +709,6 @@ impl TraceEvent {
 struct Network {
     lan: VirtualLan,
     started: Instant,
-    clock_hz: u128,
-    next_poll: u64,
-    poll_clocks: u64,
 }
 
 impl Network {
@@ -770,28 +760,16 @@ impl Network {
             }
             eprintln!("observerip-sim: capturing the wire to {}", path.display());
         }
-        let clock_hz = u128::from(options.clock.hz());
-        let poll_clocks = clock_hz * LAN_POLL_INTERVAL.as_nanos() / 1_000_000_000;
         Ok(Some(Self {
             lan,
             started: Instant::now(),
-            clock_hz,
-            next_poll: 0,
-            poll_clocks: u64::try_from(poll_clocks)?,
         }))
     }
 
-    /// Polls the LAN once per interval of simulated time, then waits while the
-    /// simulation runs ahead of real time.
-    fn service(&mut self, machine: &mut Machine) {
-        let clocks = machine.cpu().clocks();
-        if clocks < self.next_poll {
-            return;
-        }
-        self.next_poll = clocks.saturating_add(self.poll_clocks);
-        let nanos = u128::from(clocks) * 1_000_000_000 / self.clock_hz;
-        let simulated = Duration::from_nanos(u64::try_from(nanos).unwrap_or(u64::MAX));
-        self.lan.poll(simulated, machine.board_mut());
+    /// Service a due poll, then keep host-visible delays at least as long as
+    /// the firmware's simulated delays.
+    fn service(&mut self, board: &mut Board, simulated: Duration) {
+        self.lan.poll(simulated, board);
         for event in self.lan.take_events() {
             eprintln!("observerip-sim: {event}");
         }
@@ -801,28 +779,6 @@ impl Network {
             Pace::GiveUp(behind) => self.started += behind,
             Pace::Continue => {}
         }
-    }
-}
-
-/// What keeping to real time asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pace {
-    /// Simulated time is this far ahead: wait.
-    Wait(Duration),
-    /// Simulated time is this far behind, because the run could not keep up:
-    /// carry on from here rather than run faster than real time to catch up,
-    /// which would shorten every delay the host programs see.
-    GiveUp(Duration),
-    Continue,
-}
-
-fn pace(elapsed: Duration, simulated: Duration) -> Pace {
-    if simulated > elapsed + PACING_SLACK {
-        Pace::Wait(simulated - elapsed)
-    } else if elapsed > simulated + PACING_SLACK {
-        Pace::GiveUp(elapsed - simulated)
-    } else {
-        Pace::Continue
     }
 }
 
@@ -844,91 +800,83 @@ fn simulate(args: &[OsString]) -> CliResult {
     let mut board = Board::new(options.initial_flash()?, options.clock);
     board.set_mac_address(options.mac_address);
     board.set_receive_ring_end(options.ring_end);
-    let mut machine = Machine::new(board);
     let mut network = Network::open(&options)?;
+    let mut runner = Runner::new(board);
+    if network.is_some() {
+        runner = runner.with_lan();
+    }
     let mut stdout = io::stdout().lock();
     let mut next_flush = 1;
     let outcome = loop {
-        if machine.cpu().instructions() >= max_instructions {
+        if runner.cpu().instructions() >= max_instructions {
             break Ok(());
         }
         if INTERRUPTED.load(Ordering::Relaxed) {
             eprintln!("observerip-sim: stopped by Ctrl-C");
             break Ok(());
         }
-        let pc = machine.cpu().pc();
+        let pc = runner.cpu().pc();
         if options.breakpoints.contains(&pc) {
             eprintln!("breakpoint at {pc:#08x}");
             break Ok(());
         }
-        let decoded = (options.trace_len > 0)
-            .then(|| decode_mapped(machine.board(), machine.cpu().mode(), pc));
+        let decoded =
+            (options.trace_len > 0).then(|| decode_mapped(runner.board(), runner.cpu().mode(), pc));
 
-        let result = machine.step();
-        if let Some(decoded) = decoded {
-            let event = match &result {
-                Ok(Step::Instruction { .. }) => Some(TraceEvent::Instruction(decoded?)),
-                // A faulting instruction retired even if some of its bytes were unmapped.
-                Err(StepError::Fault {
-                    step: Step::Instruction { pc, .. },
-                    ..
-                }) => Some(match decoded {
+        let report = runner.step();
+        if let (Some(decoded), Some(step)) = (decoded, report.executed()) {
+            let event = match step {
+                Step::Instruction { pc, .. } => match decoded {
                     Ok(instruction) => TraceEvent::Instruction(instruction),
-                    Err(error) => TraceEvent::UndecodedInstruction { pc: *pc, error },
-                }),
-                Ok(Step::Interrupt(source))
-                | Err(StepError::Fault {
-                    step: Step::Interrupt(source),
-                    ..
-                }) => Some(TraceEvent::Interrupt {
-                    pc,
-                    source: *source,
-                }),
-                // An undefined opcode or a trapped vector executed nothing.
-                Err(_) => None,
+                    // A faulting instruction retired even if some bytes were unmapped.
+                    Err(error) if report.result.is_err() => {
+                        TraceEvent::UndecodedInstruction { pc, error }
+                    }
+                    Err(error) => return Err(error.into()),
+                },
+                Step::Interrupt(source) => TraceEvent::Interrupt { pc, source },
             };
-            if let Some(event) = event {
-                if trace.len() == options.trace_len {
-                    trace.pop_front();
-                }
-                trace.push_back((event, machine.cpu().registers()));
+            if trace.len() == options.trace_len {
+                trace.pop_front();
             }
+            trace.push_back((event, runner.cpu().registers()));
         }
-        if let Err(error) = result {
+        // The CLI has always stopped before printing a coincident reboot.
+        if let Err(error) = report.result {
             break Err(error);
         }
-        if let Some(network) = &mut network {
-            network.service(&mut machine);
+        if let (Some(network), Some(poll)) = (&mut network, report.poll) {
+            network.service(runner.board_mut(), poll.at);
         }
 
-        let retired = machine.cpu().instructions();
-        if let Some(reset) = machine.take_reset() {
-            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+        let retired = report.instructions;
+        if let Some(reset) = report.reset {
+            stdout.write_all(&runner.board_mut().uart0_mut().take_output())?;
             stdout.flush()?;
             eprintln!("observerip-sim: {reset} after {retired} instructions");
         }
         if retired >= next_flush {
             next_flush = retired.saturating_add(FLUSH_INTERVAL);
-            stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+            stdout.write_all(&runner.board_mut().uart0_mut().take_output())?;
             stdout.flush()?;
             if let Some(path) = &options.flash_state
-                && machine.board_mut().take_flash_modified()
+                && runner.board_mut().take_flash_modified()
             {
-                save_flash(path, machine.board().flash(), FlashPublish::Replace)
+                save_flash(path, runner.board().flash(), FlashPublish::Replace)
                     .map_err(|error| format!("saving {}: {error}", path.display()))?;
             }
         }
     };
-    stdout.write_all(&machine.board_mut().uart0_mut().take_output())?;
+    stdout.write_all(&runner.board_mut().uart0_mut().take_output())?;
     stdout.flush()?;
     if let Some(path) = &options.flash_state {
-        save_flash(path, machine.board().flash(), FlashPublish::Replace)
+        save_flash(path, runner.board().flash(), FlashPublish::Replace)
             .map_err(|error| format!("saving {}: {error}", path.display()))?;
     }
     for (event, registers) in &trace {
         event.print(registers);
     }
-    let cpu = machine.cpu();
+    let cpu = runner.cpu();
     eprintln!(
         "{} instructions, {} clocks",
         cpu.instructions(),
@@ -1218,15 +1166,6 @@ mod tests {
         .expect("refused");
         assert!(error.starts_with("binding UDP"), "{error}");
         assert!(!capture.exists());
-    }
-
-    #[test]
-    fn pacing_waits_when_ahead_and_gives_up_lost_time() {
-        let ms = Duration::from_millis;
-        assert_eq!(pace(ms(100), ms(150)), Pace::Wait(ms(50)));
-        assert_eq!(pace(ms(100), ms(103)), Pace::Continue);
-        assert_eq!(pace(ms(100), ms(97)), Pace::Continue);
-        assert_eq!(pace(ms(900), ms(150)), Pace::GiveUp(ms(750)));
     }
 
     #[test]
