@@ -19,10 +19,11 @@ use std::time::{Duration, Instant};
 use observerip_sim::board::{Board, Fault, Reset, SystemClock};
 use observerip_sim::boot::BootRegion;
 use observerip_sim::image::{ERASED, FLASH_SIZE, FirmwareImage};
-use observerip_sim::machine::{Machine, StepError};
+use observerip_sim::machine::StepError;
 use observerip_sim::net::{self, DEFAULT_LEASE, Event, VirtualLan};
 use observerip_sim::periph::mac::Delivery;
 use observerip_sim::periph::toe::RingEnd;
+use observerip_sim::runner::Runner;
 use smoltcp::wire::{
     EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, TcpPacket, TcpSeqNumber,
 };
@@ -267,7 +268,7 @@ fn serves_the_live_data_page_through_a_forwarded_port() {
 /// The stock image on a [`Machine`] and a [`VirtualLan`] in this process, kept
 /// to real time as the simulator's run keeps it.
 struct Station {
-    machine: Machine,
+    runner: Runner,
     lan: VirtualLan,
     /// The real time that matches simulated time zero.
     epoch: Instant,
@@ -293,7 +294,7 @@ impl Station {
     /// A station that runs `board` on a LAN that forwards no port yet.
     fn new(board: Board) -> Self {
         Self {
-            machine: Machine::new(board),
+            runner: Runner::new(board),
             lan: VirtualLan::new(DEFAULT_LEASE),
             epoch: Instant::now(),
             next_poll: 0,
@@ -321,12 +322,12 @@ impl Station {
     }
 
     fn simulated(&self) -> Duration {
-        Duration::from_nanos(self.machine.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
+        Duration::from_nanos(self.runner.cpu().clocks() * 1_000_000_000 / Self::CLOCK.hz())
     }
 
     /// A receive ring pointer in the image's BDP.
     fn bdp_pointer(&self, offset: usize) -> u16 {
-        let xram = self.machine.board().xram();
+        let xram = self.runner.board().xram();
         u16::from_be_bytes([xram[BDP + offset], xram[BDP + offset + 1]])
     }
 
@@ -337,7 +338,7 @@ impl Station {
         let (start, end) = (self.bdp_pointer(BDP_RSPP), self.bdp_pointer(BDP_REPP));
         let mut page = std::mem::replace(&mut self.receive_tail, tail);
         let ring = start..=end;
-        let xram = self.machine.board().xram();
+        let xram = self.runner.board().xram();
         // At most one lap, so a record left from an earlier lap cannot loop.
         for _ in ring.clone() {
             if page == tail || start >= end || !ring.contains(&page) {
@@ -355,34 +356,35 @@ impl Station {
 
     /// Moves what the image has printed into [`Self::console`].
     fn drain_console(&mut self) {
-        let output = self.machine.board_mut().uart0_mut().take_output();
+        let output = self.runner.board_mut().uart0_mut().take_output();
         self.console.push_str(&String::from_utf8_lossy(&output));
     }
 
+    fn watchdog_reset(&mut self) {
+        self.resets.push(self.runner.inject_reset(Reset::Watchdog));
+        self.receive_tail = self.bdp_pointer(BDP_RTPR);
+    }
+
     fn step(&mut self) -> Result<(), StepError> {
-        let result = self.machine.step();
-        // A step that faults has still applied any reset it brought, and the
-        // fault can come between polls. Keep the reset and what the image
-        // printed since the last poll, which the checks and the report read.
-        let reset = self.machine.take_reset();
-        self.resets.extend(reset);
-        if let Err(error) = result {
+        let report = self.runner.step();
+        self.resets.extend(report.reset);
+        if let Err(error) = report.result {
             self.drain_console();
             return Err(error);
         }
-        match reset {
+        match report.reset {
             // The image sets the ring up again after a reset.
             Some(_) => self.receive_tail = self.bdp_pointer(BDP_RTPR),
             None => self.follow_receive_tail(),
         }
-        let clocks = self.machine.cpu().clocks();
+        let clocks = report.clocks;
         if clocks < self.next_poll {
             return Ok(());
         }
         self.next_poll = clocks + Self::POLL_CLOCKS;
         let simulated = self.simulated();
         let mut tap = Tap {
-            board: self.machine.board_mut(),
+            board: self.runner.board_mut(),
             tcp: &mut self.tcp,
             resets: self.resets.len(),
             now: simulated,
@@ -511,7 +513,7 @@ impl Station {
                 return;
             }
             loop {
-                match self.machine.board_mut().receive_frame(&filler) {
+                match self.runner.board_mut().receive_frame(&filler) {
                     Delivery::Accepted => break,
                     Delivery::Paused => {
                         assert!(
@@ -738,7 +740,7 @@ fn a_fault_between_polls_keeps_the_console_and_the_reset() {
     let mut station = Station::new(Board::new(flash, Station::CLOCK));
     let error = station.run_until_fault(|station| {
         assert!(
-            station.machine.cpu().clocks() < Station::POLL_CLOCKS,
+            station.runner.cpu().clocks() < Station::POLL_CLOCKS,
             "the program ran past the first poll interval {}",
             station.report()
         );
@@ -795,7 +797,7 @@ fn a_large_request_at_the_end_of_the_receive_ring() {
 
     station.park_receive_ring(PAGES_LEFT);
     station
-        .machine
+        .runner
         .board_mut()
         .set_receive_ring_end(RingEnd::Fault);
     let error = station
@@ -825,7 +827,7 @@ fn assert_empty_transmit(station: &Station, error: &StepError) {
         station.report()
     );
     let record = usize::try_from(*address).expect("an xDATA address");
-    let xram = station.machine.board().xram();
+    let xram = station.runner.board().xram();
     let length = u16::from_be_bytes([xram[record + 2], xram[record + 3]]);
     assert_eq!(length, 0, "the record's length {}", station.report());
     assert_eq!(xram[record + 4], 6, "a record for TCP {}", station.report());
@@ -888,7 +890,7 @@ fn a_watchdog_reset_under_load_reboots_then_stops_at_an_empty_transmit() {
     eprintln!("watchdog reset after {whole} pages");
     let before_reset = station.tcp.flows();
     station.tcp.filter = TcpFilter::NewConnections(before_reset.clone());
-    station.machine.reset(Reset::Watchdog);
+    station.watchdog_reset();
     station.run_until("reboot", |station| station.resets.len() == 2);
     assert_eq!(
         station.resets,
@@ -1004,7 +1006,7 @@ fn a_reboot_with_an_unacknowledged_router_fin_stops_at_an_empty_transmit() {
     let (fin, sent) = dropped_fin(&station).expect("the router's FIN");
 
     let reset = station.simulated();
-    station.machine.reset(Reset::Watchdog);
+    station.watchdog_reset();
     station.tcp.filter = TcpFilter::Only(fin);
     let error = station.run_until_fault(|_| {});
     assert_empty_transmit(&station, &error);
