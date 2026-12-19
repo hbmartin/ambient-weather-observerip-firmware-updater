@@ -30,6 +30,66 @@ use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Where the updater must run relative to the checked test process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Placement {
+    /// Across the veth link from the scripted peer on Linux.
+    ScriptedPeer,
+    /// On the command side, using the simulator's loopback forward.
+    SimulatorDiscovery,
+    /// The simulator's mirrored addresses and port 69 require Linux.
+    SimulatorUpdate,
+}
+
+/// Keep this alive while running the command. The Linux handle names the
+/// checked namespace even if the original holder exits.
+pub struct Launcher(Verified);
+
+enum Verified {
+    Peer(IsolatedPair),
+    Command { _pair: IsolatedPair },
+    Sandbox(Vec<String>),
+}
+
+impl Launcher {
+    /// Verify the environment before opening any test sockets.
+    ///
+    /// # Panics
+    /// Fails closed if the requested placement cannot be verified.
+    pub fn verify(placement: Placement) -> Self {
+        let verified = if cfg!(target_os = "linux") {
+            let pair = require_isolated_pair();
+            match placement {
+                Placement::ScriptedPeer => Verified::Peer(pair),
+                Placement::SimulatorDiscovery | Placement::SimulatorUpdate => {
+                    Verified::Command { _pair: pair }
+                }
+            }
+        } else if cfg!(target_os = "macos") && placement != Placement::SimulatorUpdate {
+            let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .parent()
+                .expect("workspace");
+            Verified::Sandbox(sandbox(root))
+        } else {
+            panic!("unsupported test placement {placement:?}. {}", guidance());
+        };
+        Self(verified)
+    }
+
+    /// Construct a command exclusively in the verified placement.
+    pub fn command(&self, binary: &Path) -> Command {
+        let prefix = match &self.0 {
+            Verified::Command { .. } => return Command::new(binary),
+            Verified::Peer(pair) => pair.cli_prefix(),
+            Verified::Sandbox(prefix) => prefix.clone(),
+        };
+        let (program, args) = prefix.split_first().expect("isolation wrapper");
+        let mut command = Command::new(program);
+        command.args(args).arg(binary);
+        command
+    }
+}
+
 /// The variable in which `scripts/netns-run.sh` names the process that holds
 /// the CLI's network namespace.
 const CLI_PID: &str = "OBSERVERIP_NETNS_CLI_PID";
@@ -43,14 +103,14 @@ const CLI_LINK: &str = "cli0";
 /// [`require_isolated_pair`] checked it and this test's own. Keep it while the
 /// CLI runs: [`IsolatedPair::cli_prefix`] enters the namespace through it.
 #[derive(Debug)]
-pub struct IsolatedPair {
+struct IsolatedPair {
     namespace: File,
 }
 
 impl IsolatedPair {
     /// The command prefix that runs a program in the CLI's namespace: the one
     /// that was checked, even if the process that held it has gone since.
-    pub fn cli_prefix(&self) -> Vec<String> {
+    fn cli_prefix(&self) -> Vec<String> {
         enter(&self.namespace)
     }
 }
@@ -75,7 +135,7 @@ fn enter(namespace: &File) -> Vec<String> {
 /// # Panics
 ///
 /// When any of that does not hold, or the checks cannot run.
-pub fn require_isolated_pair() -> IsolatedPair {
+fn require_isolated_pair() -> IsolatedPair {
     let pid: u32 = env::var(CLI_PID)
         .ok()
         .and_then(|pid| pid.parse().ok())
@@ -498,7 +558,7 @@ fn send_probe(probe: Probe, port: u16) -> Outcome {
 /// # Panics
 ///
 /// When any step fails, or the sandbox cannot start.
-pub fn sandbox(repository: &Path) -> Vec<String> {
+fn sandbox(repository: &Path) -> Vec<String> {
     static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
     let profile = repository.join("scripts/localhost-only.sb");
     let prefix = vec![
@@ -705,6 +765,13 @@ mod tests {
     fn identified(own: &str, cli: &str, ids: &Identities) -> Result<(), String> {
         let (peer, client) = pair(own, cli)?;
         check_identities(&peer, &client, ids)
+    }
+
+    #[test]
+    #[cfg(not(target_os = "linux"))]
+    #[should_panic(expected = "unsupported test placement")]
+    fn simulator_update_requires_linux() {
+        Launcher::verify(Placement::SimulatorUpdate);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Entry points re-executed by the sandbox verification in this test binary.
 
-pub use observerip_test_support::isolation::*;
+pub use observerip_test_support::isolation::{Launcher, Placement};
 
 #[test]
 fn sandbox_probe() {
