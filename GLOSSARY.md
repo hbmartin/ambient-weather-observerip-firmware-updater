@@ -30,9 +30,13 @@ _Avoid_: Update request, trigger
 
 The vendor’s procedure for offering a **Firmware image** to a module at startup when its normal update path is unavailable.
 
+**Read attempt**
+
+A client asks for the **Firmware image**. The request may be lost before the updater accepts it. The client can receive every byte and send its last acknowledgment even if that acknowledgment never reaches the updater.
+
 **Read session**
 
-One attempt to deliver the **Firmware image**, starting when the updater accepts a TFTP read request.
+Delivery of the **Firmware image** starting when the updater accepts a TFTP read request.
 
 **Requester**
 
