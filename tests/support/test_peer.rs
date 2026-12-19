@@ -11,6 +11,7 @@
 //! peer is dropped or does not finish within its script's limit. Dropping the
 //! peer cancels it and waits for its threads, which closes its sockets.
 
+use crate::supervisor::{self, SETTLE_LIMIT, Signals};
 use std::fs::{self, File};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
@@ -18,12 +19,11 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::impairment::{Impairment, Observed, Proxy};
-use crate::strict_client::{self, ClientTiming, ServerState};
+use crate::strict_client::{self, ClientTiming};
 
 /// The 4.6.2 image's Search reply, which the peer fills in for each module.
 const SEARCH_REPLY: &[u8] = include_bytes!("../fixtures/search-reply-4.6.2.bin");
@@ -39,11 +39,6 @@ pub const DROP_SESSION: &[u8] = b"\0\x05\0\0Drop session";
 const POLL: Duration = Duration::from_millis(50);
 /// How long the peer waits for the CLI at each step.
 const STEP_LIMIT: Duration = Duration::from_secs(30);
-/// How long a relay stays after its client exits, for the updater to take the
-/// client's last ACK and exit: the updater's budget for the last block, five
-/// 2 s timers, and a margin.
-const SETTLE_LIMIT: Duration = Duration::from_secs(12);
-
 /// A module the peer answers Searches for.
 #[derive(Clone, Copy, Debug)]
 pub struct Module {
@@ -222,51 +217,6 @@ impl Report {
     }
 }
 
-/// What the test tells the peer's threads.
-#[derive(Debug, Default)]
-struct Signals {
-    /// The CLI has exited: nothing more will come from it.
-    updater_exited: AtomicBool,
-    /// Stop at once, killing a client the peer runs.
-    cancel: AtomicBool,
-}
-
-impl Signals {
-    fn updater_exited(&self) -> bool {
-        self.updater_exited.load(Ordering::Relaxed)
-    }
-
-    fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
-    }
-
-    /// The updater as a strict client sees it.
-    fn server_state(&self) -> ServerState {
-        if self.cancelled() {
-            ServerState::Cancelled
-        } else if self.updater_exited() {
-            ServerState::Exited
-        } else {
-            ServerState::Running
-        }
-    }
-
-    /// The CLI has exited or the peer was cancelled: waiting for the CLI is
-    /// over.
-    fn over(&self) -> bool {
-        self.updater_exited() || self.cancelled()
-    }
-
-    /// Waits until the CLI has exited, the peer was cancelled, or `limit`
-    /// passes.
-    fn wait_for_updater(&self, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        while !self.over() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-}
-
 pub struct TestPeer {
     signals: Arc<Signals>,
     /// How long [`TestPeer::finish`] waits for the script before cancelling.
@@ -348,9 +298,13 @@ impl TestPeer {
         self.upgrade.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
+    pub fn cancel(&self) {
+        self.signals.cancel();
+    }
+
     /// Tells the peer that the CLI has exited.
     pub fn note_updater_exit(&self) {
-        self.signals.updater_exited.store(true, Ordering::Relaxed);
+        self.signals.note_exit();
     }
 
     /// Notes that the CLI has exited, lets the script end on its own, and
@@ -359,15 +313,7 @@ impl TestPeer {
     /// the threads then return. An error from the upgrade thread means the CLI
     /// did not do what the script expected.
     pub fn finish(mut self) -> io::Result<Report> {
-        self.note_updater_exit();
-        let deadline = Instant::now() + self.limit;
-        while !self.is_done() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
-        let timed_out = !self.is_done();
-        if timed_out {
-            self.signals.cancel.store(true, Ordering::Relaxed);
-        }
+        let timed_out = supervisor::finish_peer(&self, self.limit);
         let searches = self
             .search
             .take()
@@ -399,7 +345,7 @@ impl Drop for TestPeer {
     /// Cancels the threads and waits for them, so that the fixed ports are
     /// free for the next test.
     fn drop(&mut self) {
-        self.signals.cancel.store(true, Ordering::Relaxed);
+        self.signals.cancel();
         if let Some(search) = self.search.take() {
             let _ = search.join();
         }
@@ -939,7 +885,7 @@ mod tests {
     #[test]
     fn a_client_finishes_after_the_updater_exits() {
         let signals = Signals::default();
-        signals.updater_exited.store(true, Ordering::Relaxed);
+        signals.note_exit();
         let run = run_client(
             r#"sleep 0.3; printf x > "$3""#,
             NOWHERE,
@@ -988,7 +934,7 @@ mod tests {
             thread::sleep(SEVERAL_POLLS);
             assert!(!directory.join(UPDATER_EXITED).exists(), "an early marker");
             assert!(!directory.join(CLIENT_OUTPUT).exists(), "it did not wait");
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         })
         .unwrap();
@@ -1018,7 +964,7 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.cancel.store(true, Ordering::Relaxed);
+            signals.cancel();
             client.join().expect("the client thread")
         })
         .unwrap();
@@ -1057,7 +1003,7 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         });
         let error = result.unwrap_err();
@@ -1092,7 +1038,7 @@ mod tests {
                 )
             });
             wait_for(&directory.join("ready"));
-            signals.updater_exited.store(true, Ordering::Relaxed);
+            signals.note_exit();
             client.join().expect("the client thread")
         });
         let error = result.unwrap_err().to_string();

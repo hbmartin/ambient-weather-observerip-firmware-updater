@@ -26,9 +26,33 @@ use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::process::{self, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Hold the fixed ports for one test, including across the two Cargo test
+/// binaries. They share the same checkout but have separate static mutexes.
+/// Use the existing read-only manifest as an advisory lock so even privileged
+/// test runs need no writable rendezvous file. Neither its bytes nor its
+/// permissions change. Closing the handle releases the lock on unwind.
+#[must_use]
+pub struct PortGuard {
+    _file: File,
+    _thread: MutexGuard<'static, ()>,
+}
+
+/// Acquire before creating either the peer or the simulator.
+pub fn take_turn() -> PortGuard {
+    static PORTS: Mutex<()> = Mutex::new(());
+    let thread = PORTS.lock().unwrap_or_else(PoisonError::into_inner);
+    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
+        .expect("test support manifest");
+    file.lock().expect("serializing fixed-port suites");
+    PortGuard {
+        _file: file,
+        _thread: thread,
+    }
+}
 
 /// Where the updater must run relative to the checked test process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
