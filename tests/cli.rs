@@ -22,17 +22,16 @@ mod strict_client;
 #[path = "support/test_peer.rs"]
 mod test_peer;
 
+use observerip_test_support::process::{Ended, Process};
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use impairment::Impairment;
@@ -54,8 +53,6 @@ const CLI_LIMIT: Duration = Duration::from_secs(90);
 /// How long the CLI may keep running once the peer is done with it.
 const CLI_GRACE: Duration = Duration::from_secs(5);
 const TFTP_PORT: u16 = 69;
-/// The signal [`Child::kill`] sends.
-const SIGKILL: i32 = 9;
 /// How the CLI's stderr ends while it waits for a read request.
 const WAITING: &str = "Waiting for a new read request (Ctrl-C to stop).\n";
 const GUIDANCE: &str = "Confirm the requester is the module you selected before pressing its reset button. After it restarts, run observerip discover and check the firmware version in its web interface.\n";
@@ -142,15 +139,6 @@ enum Termination {
     StoppedAfterPeer,
 }
 
-/// How a child that [`Running::finish`] reaped had ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Ended {
-    /// On its own, or by a signal other than the runner's.
-    Exited,
-    /// By the runner's SIGKILL.
-    Killed,
-}
-
 /// Runs the CLI with `args` under the network's wrapper, failing if it runs
 /// past [`CLI_LIMIT`].
 fn observerip(network: &Network, args: &[&str]) -> Output {
@@ -184,18 +172,21 @@ fn run_cli(
     args: &[&str],
     peer: Option<&TestPeer>,
 ) -> (Output, Termination) {
-    let mut child = Running::spawn(command);
+    let mut child = Process::spawn("observerip", command);
     let deadline = Instant::now() + limit;
     let mut peer_done = None;
     let ended = loop {
         if !child.running() {
-            break (child.finish().0, Termination::Exited);
+            break (
+                child.finish().expect("reaping observerip").0,
+                Termination::Exited,
+            );
         }
         let now = Instant::now();
         if peer.is_some_and(TestPeer::is_done) {
             let since = *peer_done.get_or_insert(now);
             if now > since + CLI_GRACE {
-                let (output, ended) = child.finish();
+                let (output, ended) = child.finish().expect("reaping observerip");
                 let termination = match ended {
                     Ended::Killed => Termination::StoppedAfterPeer,
                     Ended::Exited => Termination::Exited,
@@ -204,7 +195,7 @@ fn run_cli(
             }
         }
         if now > deadline {
-            let (output, ended) = child.finish();
+            let (output, ended) = child.finish().expect("reaping observerip");
             assert_eq!(
                 ended,
                 Ended::Exited,
@@ -218,84 +209,6 @@ fn run_cli(
         peer.note_updater_exit();
     }
     ended
-}
-
-/// A child whose output threads read as it runs, so that a full pipe cannot
-/// stall it, and which is killed and reaped if dropped still running.
-struct Running {
-    child: Child,
-    stdout: Option<JoinHandle<Vec<u8>>>,
-    stderr: Option<JoinHandle<Vec<u8>>>,
-}
-
-impl Running {
-    fn spawn(command: &mut Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("starting observerip");
-        let stdout = read_all(child.stdout.take().expect("stdout"));
-        let stderr = read_all(child.stderr.take().expect("stderr"));
-        Self {
-            child,
-            stdout: Some(stdout),
-            stderr: Some(stderr),
-        }
-    }
-
-    fn running(&mut self) -> bool {
-        self.child
-            .try_wait()
-            .expect("waiting for observerip")
-            .is_none()
-    }
-
-    /// Kills the child if it is still running, reaps it, and returns its
-    /// output and how it ended: [`Ended::Killed`] only if the runner's
-    /// SIGKILL ended it, not when it exited between the check and the kill.
-    fn finish(&mut self) -> (Output, Ended) {
-        let killed = self.running();
-        if killed {
-            // A child that has exited but is not yet reaped takes the signal
-            // without error, so any error here is the runner's own.
-            self.child.kill().expect("killing observerip");
-        }
-        let status = self.child.wait().expect("reaping observerip");
-        let ended = if killed && status.signal() == Some(SIGKILL) {
-            Ended::Killed
-        } else {
-            Ended::Exited
-        };
-        let join = |reader: &mut Option<JoinHandle<Vec<u8>>>| {
-            reader
-                .take()
-                .map(|reader| reader.join().expect("output thread"))
-                .unwrap_or_default()
-        };
-        let output = Output {
-            status,
-            stdout: join(&mut self.stdout),
-            stderr: join(&mut self.stderr),
-        };
-        (output, ended)
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn read_all(mut stream: impl Read + Send + 'static) -> JoinHandle<Vec<u8>> {
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let _ = stream.read_to_end(&mut bytes);
-        bytes
-    })
 }
 
 fn text(bytes: &[u8]) -> &str {

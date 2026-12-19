@@ -15,13 +15,13 @@
 //!   Linux under `scripts/netns-run.sh`, whose namespace has 198.18.0.1 and
 //!   198.18.0.100 on its loopback and lets the CLI bind UDP 69.
 
+use observerip_test_support::process::Process;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::thread::{self, JoinHandle};
+use std::process::Command;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use observerip_sim::pcap;
@@ -121,119 +121,11 @@ fn require_lan_addresses() {
     }
 }
 
-/// A child process whose output threads collect, killed when dropped.
-struct Process {
-    name: &'static str,
-    child: Child,
-    stdout: Arc<Mutex<String>>,
-    stderr: Arc<Mutex<String>>,
-    readers: Vec<JoinHandle<()>>,
-}
-
-impl Process {
-    fn spawn(name: &'static str, command: &mut Command) -> Self {
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap_or_else(|error| panic!("starting {name}: {error}"));
-        let (stdout, stdout_reader) = collect(child.stdout.take().expect("stdout"));
-        let (stderr, stderr_reader) = collect(child.stderr.take().expect("stderr"));
-        Self {
-            name,
-            child,
-            stdout,
-            stderr,
-            readers: vec![stdout_reader, stderr_reader],
-        }
-    }
-
-    fn stdout(&self) -> String {
-        self.stdout
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn stderr(&self) -> String {
-        self.stderr
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    /// Waits until `done` holds for the output, failing after `limit`.
-    fn wait_for(&mut self, what: &str, limit: Duration, done: impl Fn(&str, &str) -> bool) {
-        let end = Instant::now() + limit;
-        loop {
-            if done(&self.stdout(), &self.stderr()) {
-                return;
-            }
-            let exited = self.child.try_wait().expect("polling the child");
-            assert!(
-                exited.is_none() && Instant::now() < end,
-                "{} gave no {what} (exit: {exited:?}) {}",
-                self.name,
-                self.report()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn wait_for_stderr(&mut self, line: &str, limit: Duration) {
-        self.wait_for(&format!("{line:?}"), limit, |_, stderr| {
-            stderr.contains(line)
-        });
-    }
-
-    /// Waits for the process to exit, failing after `limit`, and then for its
-    /// output to be read to the end.
-    fn exit(&mut self, limit: Duration) -> ExitStatus {
-        let end = Instant::now() + limit;
-        loop {
-            if let Some(status) = self.child.try_wait().expect("polling the child") {
-                for reader in self.readers.drain(..) {
-                    reader.join().expect("an output thread");
-                }
-                return status;
-            }
-            assert!(
-                Instant::now() < end,
-                "{} did not exit {}",
-                self.name,
-                self.report()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    fn report(&self) -> String {
-        format!(
-            "\n--- {} stdout ---\n{}\n--- {} stderr ---\n{}",
-            self.name,
-            self.stdout(),
-            self.name,
-            self.stderr()
-        )
-    }
-}
-
-impl Drop for Process {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        for reader in self.readers.drain(..) {
-            let _ = reader.join();
-        }
-    }
-}
-
 /// Stops the simulator as Ctrl-C does, waits for it to exit and for its output
 /// to be read to the end, and checks that it ended its run cleanly and never
 /// stopped capturing, so that the capture file is complete.
 fn stop_with_ctrl_c(simulator: &mut Process) {
-    let pid = simulator.child.id().to_string();
+    let pid = simulator.id().to_string();
     let sent = Command::new("kill")
         .args(["-INT", &pid])
         .status()
@@ -245,26 +137,6 @@ fn stop_with_ctrl_c(simulator: &mut Process) {
     let stderr = simulator.stderr();
     assert!(stderr.contains(STOPPED), "{report}");
     assert!(!stderr.contains(CAPTURE_FAILED), "{report}");
-}
-
-/// Collects `stream` on a thread, which ends when the stream closes.
-fn collect(stream: impl Read + Send + 'static) -> (Arc<Mutex<String>>, JoinHandle<()>) {
-    let text = Arc::new(Mutex::new(String::new()));
-    let sink = Arc::clone(&text);
-    let reader = thread::spawn(move || {
-        let mut reader = BufReader::new(stream);
-        let mut line = Vec::new();
-        while reader
-            .read_until(b'\n', &mut line)
-            .is_ok_and(|read| read > 0)
-        {
-            sink.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push_str(&String::from_utf8_lossy(&line));
-            line.clear();
-        }
-    });
-    (text, reader)
 }
 
 /// The simulator on 198.18.0.0/24 with `forwards`, booted until the module
@@ -558,7 +430,7 @@ fn the_cli_trigger_reboots_the_simulated_module_without_a_read_request() {
 
     // The CLI is still waiting for a read request.
     assert!(
-        update.child.try_wait().expect("polling").is_none(),
+        update.running(),
         "the CLI keeps waiting {}",
         update.report()
     );

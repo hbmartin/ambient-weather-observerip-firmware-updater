@@ -3,3 +3,6 @@ name = "observerip-test-support"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+nix = { version = "0.32", features = ["poll"] }
