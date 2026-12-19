@@ -19,11 +19,11 @@
 
 use std::collections::BTreeSet;
 use std::env;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Read as _;
 use std::net::{Ipv4Addr, UdpSocket};
 use std::os::fd::AsRawFd as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::{self, Command, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -32,22 +32,56 @@ use std::time::{Duration, Instant};
 
 /// Hold the fixed ports for one test, including across the two Cargo test
 /// binaries. They share the same checkout but have separate static mutexes.
-/// Use the existing read-only manifest as an advisory lock so even privileged
-/// test runs need no writable rendezvous file. Neither its bytes nor its
-/// permissions change. Closing the handle releases the lock on unwind.
+/// Closing the handle releases the lock on unwind. Never unlink the file,
+/// as a waiter may already have opened the same inode.
 #[must_use]
 pub struct PortGuard {
     _file: File,
     _thread: MutexGuard<'static, ()>,
 }
 
+// Identify the checkout by its directory, even across profiles and target
+// directories. The source tree can be read-only or on a network filesystem.
+fn port_lock_file(directory: &Path) -> File {
+    let checkout = fs::metadata(env!("CARGO_MANIFEST_DIR")).expect("test support directory");
+    let path = directory.join(format!(
+        "observerip-ports-{}-{}.lock",
+        checkout.dev(),
+        checkout.ino()
+    ));
+    // Linux NFS clients require write access for exclusive locks. The macOS
+    // tests can run as root, so never follow a symlink or truncate a file.
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .unwrap_or_else(|error| panic!("opening port lock {}: {error}", path.display()));
+    assert!(
+        file.metadata().expect("port lock metadata").is_file(),
+        "expected a regular file at {}",
+        path.display()
+    );
+    file
+}
+
 /// Acquire before creating either the peer or the simulator.
+///
+/// # Panics
+/// If the suites cannot coordinate through the shared temporary directory.
 pub fn take_turn() -> PortGuard {
+    take_turn_in(&env::temp_dir())
+}
+
+fn take_turn_in(directory: &Path) -> PortGuard {
     static PORTS: Mutex<()> = Mutex::new(());
     let thread = PORTS.lock().unwrap_or_else(PoisonError::into_inner);
-    let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml"))
-        .expect("test support manifest");
-    file.lock().expect("serializing fixed-port suites");
+    let file = port_lock_file(directory);
+    file.lock()
+        .expect("fixed-port suites need a shared TMPDIR with file locking");
     PortGuard {
         _file: file,
         _thread: thread,
@@ -756,6 +790,60 @@ pub fn an_ordinary_run_of_the_probe_sends_nothing() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_lock_is_writable_and_separate_from_the_manifest() {
+        use std::io::Write as _;
+
+        let guard = take_turn();
+        let mut file = &guard._file;
+        // A zero-byte write checks the access mode without changing the file.
+        assert_eq!(
+            file.write(&[])
+                .expect("exclusive NFS locks need write access"),
+            0
+        );
+        let manifest = fs::metadata(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let lock = file.metadata().unwrap();
+        assert_ne!((lock.dev(), lock.ino()), (manifest.dev(), manifest.ino()));
+    }
+
+    #[test]
+    fn port_lock_excludes_another_process_until_drop() {
+        const PROBE: &str = "OBSERVERIP_PORT_LOCK_PROBE";
+        if let Ok(expected) = env::var(PROBE) {
+            match port_lock_file(&env::temp_dir()).try_lock() {
+                Ok(()) => assert_eq!(expected, "free"),
+                Err(fs::TryLockError::WouldBlock) => assert_eq!(expected, "held"),
+                Err(error) => panic!("probing the fixed-port lock: {error}"),
+            }
+            return;
+        }
+        // Other suites may be waiting for the real lock when the guard drops.
+        let directory = env::temp_dir().join(format!("observerip-lock-test-{}", process::id()));
+        fs::create_dir(&directory).unwrap();
+        let probe = |expected| {
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "isolation::tests::port_lock_excludes_another_process_until_drop",
+                ])
+                .env(PROBE, expected)
+                .env("TMPDIR", &directory)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(
+                String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{output:?}"
+            );
+        };
+        let guard = take_turn_in(&directory);
+        probe("held");
+        drop(guard);
+        probe("free");
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     const OWN: &str = "1: lo: <LOOPBACK,UP,LOWER_UP> mtu 65536 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\\    link/loopback 00:00:00:00:00:00 brd 00:00:00:00:00:00 promiscuity 0 allmulti 0 minmtu 0 maxmtu 0 addrgenmode eui64 numtxqueues 1 numrxqueues 1\n\
                        3: peer0@if2: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc noqueue state UP mode DEFAULT group default qlen 1000\\    link/ether 6a:3b:0c:11:22:33 brd ff:ff:ff:ff:ff:ff link-netnsid 0 promiscuity 0 allmulti 0 minmtu 68 maxmtu 65535 \\    veth addrgenmode eui64 numtxqueues 1 numrxqueues 1\n";
