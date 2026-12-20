@@ -10,7 +10,7 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.os == 'ubuntu-latest' && 'bp-ubuntu-26-x64-4x' || matrix.os }}
     steps:
       - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -57,7 +57,7 @@ jobs:
 
   fuzz:
     # The packet parsers' properties, 30 s per target (fuzz/src/lib.rs).
-    runs-on: ubuntu-latest
+    runs-on: bp-ubuntu-26-x64-4x
     steps:
       - uses: actions/checkout@v6
       # The fuzz crate is outside the workspace, so the check job skips it.
